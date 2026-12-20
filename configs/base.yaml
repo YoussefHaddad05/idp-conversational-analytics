@@ -1,0 +1,26 @@
+# =============================================================================
+# Base Configuration — Shared Paths, Reproducibility, Runtime & Logging
+# =============================================================================
+
+project:
+  name: idp-conversational-analytics
+  seed: 42
+
+paths:
+  data_raw: data/raw
+  data_processed: data/processed
+  data_splits: data/splits
+  data_samples: data/samples
+  labels_file: configs/labels.json
+  checkpoints_dir: checkpoints
+  reports_dir: reports
+  figures_dir: reports/figures
+
+runtime:
+  device: auto  # auto | cpu | cuda | mps
+  num_workers: 2
+  use_amp: true
+
+logging:
+  level: INFO
+  format: "%(asctime)s | %(levelname)s | %(name)s | %(message)s"

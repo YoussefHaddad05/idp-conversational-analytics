@@ -1,0 +1,226 @@
+"""Typed configuration loaders for YAML configs and .env runtime settings."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def resolve_path(path_like: str | Path, root: Path = PROJECT_ROOT) -> Path:
+    """Resolve a path relative to the repository root if it is not already absolute."""
+    path = Path(path_like)
+    return path if path.is_absolute() else root / path
+
+
+def load_yaml(path: str | Path) -> dict[str, Any]:
+    """Load a YAML file into a dictionary."""
+    resolved = resolve_path(path)
+    with resolved.open("r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected mapping in YAML file {resolved}, got {type(data).__name__}")
+    return data
+
+
+class ProjectInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = "idp-conversational-analytics"
+    seed: int = 42
+
+
+class PathsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    data_raw: Path = Path("data/raw")
+    data_processed: Path = Path("data/processed")
+    data_splits: Path = Path("data/splits")
+    data_samples: Path = Path("data/samples")
+    labels_file: Path = Path("configs/labels.json")
+    checkpoints_dir: Path = Path("checkpoints")
+    reports_dir: Path = Path("reports")
+    figures_dir: Path = Path("reports/figures")
+
+
+class RuntimeConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str = "auto"
+    num_workers: int = 2
+    use_amp: bool = True
+
+
+class LoggingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    level: str = "INFO"
+    format: str = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+
+
+class BaseConfig(BaseModel):
+    """Typed representation of configs/base.yaml."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project: ProjectInfo = Field(default_factory=ProjectInfo)
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+
+
+class DatasetSourceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hf_repo: str = "mathieu1256/FATURA2-invoices"
+    hf_train_split: str = "train"
+    hf_test_split: str = "test"
+    total_samples: int = 10000
+    num_templates: int = 50
+
+
+class SplitsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    intra_path: Path = Path("data/splits/splits_intra.json")
+    inter_path: Path = Path("data/splits/splits_inter.json")
+    train_size: int = 7200
+    val_size: int = 1400
+    test_size: int = 1400
+    inter_val_templates: int = 7
+    inter_test_templates: int = 8
+    seed: int = 42
+
+
+class ReadingOrderConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    line_y_tolerance: int = 12
+
+
+class PreprocessingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    placeholder_tokens: list[str] = Field(default_factory=lambda: ["table", "logo"])
+    placeholder_tag_ids: list[int] = Field(default_factory=lambda: [10, 11])
+    filter_placeholders: bool = True
+    raw_bbox_space: str = "pixel"
+    default_image_width: int = 595
+    default_image_height: int = 841
+    bbox_scale: int = 1000
+    reading_order: ReadingOrderConfig = Field(default_factory=ReadingOrderConfig)
+    bio_format: bool = True
+    o_tag: str = "O"
+    o_tag_id: int = 13
+    raw_tag_to_entity: dict[int, str] = Field(
+        default_factory=lambda: {
+            0: "SELLER_SITE",
+            1: "TOTAL",
+            2: "TOTAL_WORDS",
+            3: "INVOICE_DATE",
+            4: "DUE_DATE",
+            5: "BUYER",
+            6: "SELLER_NAME",
+            8: "BILL_TO",
+            9: "SHIP_TO",
+            10: "TABLE",
+            11: "LOGO",
+            12: "INVOICE_NUMBER",
+            13: "O",
+        }
+    )
+
+
+class DatasetOutputsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    processed_all: Path = Path("data/processed/fatura2_all.parquet")
+    processed_train: Path = Path("data/processed/train.parquet")
+    processed_val: Path = Path("data/processed/val.parquet")
+    processed_test: Path = Path("data/processed/test.parquet")
+    labels_path: Path = Path("configs/labels.json")
+    audit_path: Path = Path("reports/fatura2_eda_audit.json")
+
+
+class DatasetConfig(BaseModel):
+    """Typed representation of configs/dataset.yaml."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset: DatasetSourceConfig = Field(default_factory=DatasetSourceConfig)
+    splits: SplitsConfig = Field(default_factory=SplitsConfig)
+    preprocessing: PreprocessingConfig = Field(default_factory=PreprocessingConfig)
+    outputs: DatasetOutputsConfig = Field(default_factory=DatasetOutputsConfig)
+
+
+class Settings(BaseSettings):
+    """Environment-backed runtime settings loaded from .env and process env."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_env: str = "development"
+    log_level: str = "INFO"
+    random_seed: int = 42
+    device: str = "auto"
+
+    postgres_host: str = "localhost"
+    postgres_port: int = 5432
+    postgres_db: str = "idp_analytics"
+    postgres_user: str = "idp_admin"
+    postgres_password: str = "change_me_admin_password"
+    postgres_readonly_user: str = "analytics_readonly"
+    postgres_readonly_password: str = "change_me_readonly_password"
+
+    database_url: str = (
+        "postgresql+psycopg://idp_admin:change_me_admin_password@localhost:5432/idp_analytics"
+    )
+    database_readonly_url: str = (
+        "postgresql+psycopg://analytics_readonly:change_me_readonly_password"
+        "@localhost:5432/idp_analytics"
+    )
+
+    chroma_host: str = "localhost"
+    chroma_port: int = 8001
+    chroma_persist_dir: str = "./chroma_data"
+    chroma_collection: str = "documents_chunks"
+
+    llm_provider: str = "gemini"
+    llm_model: str = "gemini-2.5-flash"
+    llm_api_key: str = ""
+    ollama_base_url: str = "http://localhost:11434"
+
+    active_ner_model: str = "layoutlmv3"
+    active_ner_model_path: str = "./checkpoints/layoutlmv3/best"
+    ner_confidence_threshold: float = 0.75
+
+    ocr_engine: str = "paddleocr"
+    ocr_fallback_engine: str = "easyocr"
+    hf_token: str | None = None
+
+
+def load_base_config(path: str | Path = "configs/base.yaml") -> BaseConfig:
+    """Load and validate BaseConfig from YAML."""
+    return BaseConfig.model_validate(load_yaml(path))
+
+
+def load_dataset_config(path: str | Path = "configs/dataset.yaml") -> DatasetConfig:
+    """Load and validate DatasetConfig from YAML."""
+    return DatasetConfig.model_validate(load_yaml(path))
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached environment Settings instance."""
+    return Settings()

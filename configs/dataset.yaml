@@ -1,0 +1,60 @@
+# =============================================================================
+# Dataset & Preprocessing Contract — FATURA2-invoices (Verified via EDA Audit)
+# =============================================================================
+
+dataset:
+  hf_repo: mathieu1256/FATURA2-invoices
+  hf_train_split: train
+  hf_test_split: test
+  total_samples: 10000
+  num_templates: 50
+
+splits:
+  intra_path: data/splits/splits_intra.json
+  inter_path: data/splits/splits_inter.json
+  train_size: 7200
+  val_size: 1400
+  test_size: 1400
+  inter_val_templates: 7
+  inter_test_templates: 7
+  seed: 42
+
+preprocessing:
+  placeholder_tokens:
+    - table
+    - logo
+  placeholder_tag_ids:
+    - 10
+    - 11
+  filter_placeholders: true
+  raw_bbox_space: pixel
+  default_image_width: 595
+  default_image_height: 841
+  bbox_scale: 1000  # Normalize [x0, y0, x1, y1] coordinates to [0, 1000]
+  reading_order:
+    line_y_tolerance: 12  # Y-center tolerance (in normalized [0, 1000] units)
+  bio_format: true
+  o_tag: "O"
+  o_tag_id: 13
+  raw_tag_to_entity:
+    0: SELLER_SITE
+    1: TOTAL
+    2: TOTAL_WORDS
+    3: INVOICE_DATE
+    4: DUE_DATE
+    5: BUYER
+    6: SELLER_NAME
+    8: BILL_TO
+    9: SHIP_TO
+    10: TABLE
+    11: LOGO
+    12: INVOICE_NUMBER
+    13: O
+
+outputs:
+  processed_all: data/processed/fatura2_all.parquet
+  processed_train: data/processed/train.parquet
+  processed_val: data/processed/val.parquet
+  processed_test: data/processed/test.parquet
+  labels_path: configs/labels.json
+  audit_path: reports/fatura2_eda_audit.json
