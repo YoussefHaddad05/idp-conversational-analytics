@@ -15,12 +15,18 @@ from idp_analytics.config import resolve_path
 from idp_analytics.data.pytorch_dataset import Vocabulary, collate_sequence_batch
 from idp_analytics.models.base import BaseSequenceTagger
 from idp_analytics.models.neural.crf import LinearChainCRF
-from idp_analytics.models.neural.embeddings import WordCharEmbedding
+from idp_analytics.models.neural.embeddings import (
+    LEXICAL_FEATURE_DIM,
+    WordCharEmbedding,
+    extract_lexical_features,
+)
 from idp_analytics.models.neural.trainer import move_batch_to_device, resolve_device
+
+_LEGACY_OPTIONAL_CRF_BUFFERS = {"crf.allowed_start", "crf.allowed_transitions"}
 
 
 class BiLSTMCRF(nn.Module, BaseSequenceTagger):
-    """Word + Char-CNN -> Bidirectional LSTM -> Linear-Chain CRF (or CE ablation)."""
+    """Word + Char-CNN (+ Lexical) -> Bidirectional LSTM -> Linear-Chain CRF."""
 
     def __init__(
         self,
@@ -36,7 +42,12 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         hidden_dim: int = 256,
         num_layers: int = 2,
         dropout: float = 0.3,
+        word_dropout: float = 0.0,
+        use_lexical_features: bool = False,
+        lexical_proj_dim: int = 32,
         use_crf: bool = True,
+        use_iob2_constraints: bool = False,
+        id2label: Mapping[int | str, str] | None = None,
         class_weights: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
@@ -51,7 +62,11 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
         self.dropout_rate = dropout
+        self.word_dropout = word_dropout
+        self.use_lexical_features = use_lexical_features
+        self.lexical_proj_dim = lexical_proj_dim
         self.use_crf = use_crf
+        self.use_iob2_constraints = use_iob2_constraints
 
         self.embedding = WordCharEmbedding(
             vocab_size=vocab_size,
@@ -63,6 +78,10 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
             use_char_cnn=use_char_cnn,
             dropout=dropout,
             padding_idx=Vocabulary.PAD_ID,
+            word_dropout=word_dropout,
+            use_lexical_features=use_lexical_features,
+            lexical_feat_dim=LEXICAL_FEATURE_DIM,
+            lexical_proj_dim=lexical_proj_dim,
         )
         self.lstm = nn.LSTM(
             input_size=self.embedding.output_dim,
@@ -76,7 +95,8 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         self.classifier = nn.Linear(hidden_dim * 2, num_labels)
 
         if use_crf:
-            self.crf: LinearChainCRF | None = LinearChainCRF(num_labels)
+            crf_id2label = id2label if use_iob2_constraints else None
+            self.crf: LinearChainCRF | None = LinearChainCRF(num_labels, id2label=crf_id2label)
         else:
             self.crf = None
 
@@ -88,7 +108,9 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         # Attached after loading or training for BaseSequenceTagger.predict / save
         self._vocab: Vocabulary | None = None
         self._label2id: dict[str, int] | None = None
-        self._id2label: dict[str, str] | None = None
+        self._id2label: dict[str, str] | None = (
+            {str(k): str(v) for k, v in id2label.items()} if id2label is not None else None
+        )
 
     def model_config(self) -> dict[str, Any]:
         """Return constructor hyperparameters for checkpoint serialization."""
@@ -104,7 +126,11 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
             "hidden_dim": self.hidden_dim,
             "num_layers": self.num_layers,
             "dropout": self.dropout_rate,
+            "word_dropout": self.word_dropout,
+            "use_lexical_features": self.use_lexical_features,
+            "lexical_proj_dim": self.lexical_proj_dim,
             "use_crf": self.use_crf,
+            "use_iob2_constraints": self.use_iob2_constraints,
         }
 
     def attach_artifacts(
@@ -123,9 +149,24 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         word_ids: torch.Tensor,
         char_ids: torch.Tensor,
         lengths: torch.Tensor,
+        tokens: Sequence[Sequence[str]] | None = None,
+        lexical_features: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute per-token emission logits `(batch, seq_len, num_labels)`."""
-        emb = self.embedding(word_ids, char_ids)
+        lex_feats = lexical_features
+        if self.use_lexical_features and lex_feats is None:
+            if tokens is None:
+                raise ValueError(
+                    "Either `tokens` or `lexical_features` must be passed when "
+                    "use_lexical_features=True."
+                )
+            lex_feats = extract_lexical_features(
+                tokens_batch=tokens,
+                max_len=int(word_ids.shape[1]),
+                device=word_ids.device,
+            )
+
+        emb = self.embedding(word_ids, char_ids, lexical_features=lex_feats)
         packed = pack_padded_sequence(
             emb,
             lengths.detach().cpu(),
@@ -142,7 +183,13 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
 
     def compute_loss(self, batch: Mapping[str, Any]) -> torch.Tensor:
         """Compute CRF negative log-likelihood (or masked cross-entropy when `use_crf=False`)."""
-        emissions = self.forward(batch["word_ids"], batch["char_ids"], batch["lengths"])
+        emissions = self.forward(
+            batch["word_ids"],
+            batch["char_ids"],
+            batch["lengths"],
+            tokens=batch.get("tokens"),
+            lexical_features=batch.get("lexical_features"),
+        )
         mask = batch["attention_mask"].bool()
         tags = batch["label_ids"]
 
@@ -160,7 +207,13 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
     @torch.no_grad()
     def decode(self, batch: Mapping[str, Any]) -> list[list[int]]:
         """Decode optimal tag ID sequences trimmed to each document's true length."""
-        emissions = self.forward(batch["word_ids"], batch["char_ids"], batch["lengths"])
+        emissions = self.forward(
+            batch["word_ids"],
+            batch["char_ids"],
+            batch["lengths"],
+            tokens=batch.get("tokens"),
+            lexical_features=batch.get("lexical_features"),
+        )
         mask = batch["attention_mask"].bool()
 
         if self.use_crf and self.crf is not None:
@@ -273,7 +326,7 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         device: str = "auto",
         **kwargs: Any,
     ) -> BiLSTMCRF:
-        """Restore a saved BiLSTMCRF checkpoint from disk."""
+        """Restore a saved BiLSTMCRF checkpoint from disk (v1 and v2 compatible)."""
         resolved = resolve_path(checkpoint_path)
         if resolved.is_dir():
             resolved = resolved / "best_model.pt"
@@ -283,12 +336,33 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         cfg = dict(ckpt["model_config"])
         state_dict = ckpt["model_state_dict"]
         class_weights = state_dict.get("class_weights")
-        model = cls(**cfg, class_weights=class_weights)
-        model.load_state_dict(state_dict)
+        id2label = ckpt.get("id2label")
+        crf_id2label = id2label if cfg.get("use_iob2_constraints", False) else None
+
+        model = cls(**cfg, class_weights=class_weights, id2label=crf_id2label)
+
+        is_legacy_v1 = (
+            model.use_crf
+            and "crf.allowed_start" not in state_dict
+            and "crf.allowed_transitions" not in state_dict
+        )
+        if is_legacy_v1:
+            incompatible = model.load_state_dict(state_dict, strict=False)
+            unexpected = incompatible.unexpected_keys
+            missing = [
+                k for k in incompatible.missing_keys if k not in _LEGACY_OPTIONAL_CRF_BUFFERS
+            ]
+            if unexpected or missing:
+                raise RuntimeError(
+                    f"Legacy checkpoint mismatch: missing={missing}, unexpected={unexpected}"
+                )
+        else:
+            model.load_state_dict(state_dict, strict=True)
+
         model.to(target_device)
         model.eval()
 
-        if ckpt.get("vocab") is not None and ckpt.get("label2id") and ckpt.get("id2label"):
+        if ckpt.get("vocab") is not None and ckpt.get("label2id") and id2label:
             v_data = ckpt["vocab"]
             vocab = Vocabulary(
                 min_freq=int(v_data["min_freq"]),
@@ -301,6 +375,6 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
             model.attach_artifacts(
                 vocab=vocab,
                 label2id=ckpt["label2id"],
-                id2label=ckpt["id2label"],
+                id2label=id2label,
             )
         return model

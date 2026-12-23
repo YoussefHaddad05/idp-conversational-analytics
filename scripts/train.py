@@ -149,7 +149,12 @@ def train_bilstm_crf(
         hidden_dim=int(m_cfg.get("hidden_dim", 256)),
         num_layers=int(m_cfg.get("num_layers", 2)),
         dropout=float(m_cfg.get("dropout", 0.3)),
+        word_dropout=float(m_cfg.get("word_dropout", 0.0)),
+        use_lexical_features=bool(m_cfg.get("use_lexical_features", False)),
+        lexical_proj_dim=int(m_cfg.get("lexical_proj_dim", 32)),
         use_crf=bool(m_cfg.get("use_crf", True)),
+        use_iob2_constraints=bool(m_cfg.get("use_iob2_constraints", False)),
+        id2label=labels_cfg["id2label"],
         class_weights=class_weights,
     )
     model.attach_artifacts(
