@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -24,9 +25,15 @@ from idp_analytics.data import (
     load_labels_json,
     load_text_split,
 )
-from idp_analytics.evaluation.metrics import build_benchmark_summary
+from idp_analytics.evaluation.metrics import (
+    build_benchmark_summary,
+    evaluate_bio_predictions,
+    save_metrics_report,
+)
+from idp_analytics.models.hmm.model import HMMConfig, HMMTagger
 from idp_analytics.models.neural.augmentation import SpanShuffleDataset
 from idp_analytics.models.neural.bilstm_crf import BiLSTMCRF
+from idp_analytics.models.neural.rnn import BiRNNTagger
 from idp_analytics.models.neural.trainer import (
     NeuralSequenceTrainer,
     build_rare_entity_sample_weights,
@@ -141,8 +148,10 @@ def train_bilstm_crf(
     batch_size: int | None,
     smoke_test: bool,
     device: str,
+    model_cls: type[BiLSTMCRF] = BiLSTMCRF,
+    model_name: str = "bilstm_crf",
 ) -> dict[str, Any]:
-    """Train and evaluate BiLSTM-CRF using NeuralSequenceTrainer."""
+    """Train and evaluate BiLSTM-CRF (or a subclass of it) using NeuralSequenceTrainer."""
     base_cfg = load_base_config()
     ds_cfg = load_dataset_config()
     m_cfg = cfg["model"]
@@ -185,7 +194,7 @@ def train_bilstm_crf(
             max_weight=float(t_cfg.get("max_class_weight", 10.0)),
         )
 
-    model = BiLSTMCRF(
+    model = model_cls(
         vocab_size=vocab.num_words,
         char_vocab_size=vocab.num_chars,
         num_labels=int(labels_cfg["num_labels"]),
@@ -220,7 +229,7 @@ def train_bilstm_crf(
         vocab=vocab,
         label2id=labels_cfg["label2id"],
         id2label=labels_cfg["id2label"],
-        model_name="bilstm_crf",
+        model_name=model_name,
         model_config=model.model_config(),
         split_mode=split_mode,
         lr=float(t_cfg.get("lr", 1e-3)),
@@ -254,13 +263,77 @@ def train_bilstm_crf(
     return result
 
 
-# Teammates can register additional runners (`hmm`, `rnn`, `bigru_crf`, `bert`, `layoutlmv3`) here
+def train_rnn(cfg: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """Train and evaluate the BiRNN baseline with the same pipeline as BiLSTM-CRF."""
+    return train_bilstm_crf(cfg, **kwargs, model_cls=BiRNNTagger, model_name=BiRNNTagger.MODEL_NAME)
+
+
+def train_hmm(
+    cfg: dict[str, Any],
+    *,
+    split_mode: str,
+    output_dir: Path,
+    metrics_dir: Path,
+    smoke_test: bool,
+    **_: Any,  # The HMM has no epochs, batches, or device
+) -> dict[str, Any]:
+    """Fit the HMM on train, evaluate it on test, and save the model and its metrics."""
+    _, train_tokens, _, train_tags, _ = load_text_split("train", split_mode=split_mode)
+    _, test_tokens, _, test_tags, _ = load_text_split("test", split_mode=split_mode)
+    if smoke_test:
+        train_tokens, train_tags = train_tokens[:64], train_tags[:64]
+        test_tokens, test_tags = test_tokens[:32], test_tags[:32]
+
+    tagger = HMMTagger(load_labels_json()["labels"], HMMConfig.model_validate(cfg["model"]))
+    tagger.fit(train_tokens, train_tags)
+    model_path = tagger.save(output_dir / tagger.MODEL_NAME)
+
+    # Same latency protocol as NeuralSequenceTrainer: one document at a time, first 200 documents
+    latencies_ms = []
+    for tokens in test_tokens[:200]:
+        start = time.perf_counter()
+        tagger.predict([tokens])
+        latencies_ms.append((time.perf_counter() - start) * 1000.0)
+
+    report = evaluate_bio_predictions(
+        true_tags=test_tags,
+        pred_tags=tagger.predict(test_tokens),
+        model_name=tagger.MODEL_NAME,
+        split_name="test",
+        split_mode=split_mode,
+        latencies_ms=latencies_ms,
+        param_count=tagger.param_count,
+        checkpoint_size_mb=model_path.stat().st_size / (1024 * 1024),
+        extra_metadata={"config": cfg["model"]},
+    )
+    metrics_path = save_metrics_report(
+        report, metrics_dir / f"{tagger.MODEL_NAME}_{split_mode}.json"
+    )
+    logger.info(
+        "Saved test metrics to %s (micro_f1=%.4f, sf_macro_f1=%.4f)",
+        metrics_path,
+        report["micro_f1"],
+        report["support_filtered_macro_f1"],
+    )
+    build_benchmark_summary(
+        metrics_dir=metrics_dir,
+        out_csv=metrics_dir.parent / "benchmark_summary.csv",
+        out_json=metrics_dir.parent / "benchmark_summary.json",
+    )
+    return {"test_metrics": report, "metrics_path": str(metrics_path)}
+
+
+# Teammates can register additional runners (`bigru_crf`, `bert`, `layoutlmv3`) here
 MODEL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
     "bilstm_crf": train_bilstm_crf,
+    "hmm": train_hmm,
+    "rnn": train_rnn,
 }
 
 DEFAULT_CONFIGS: dict[str, str] = {
     "bilstm_crf": "configs/models/bilstm_crf.yaml",
+    "hmm": "configs/models/hmm.yaml",
+    "rnn": "configs/models/rnn.yaml",
 }
 
 
