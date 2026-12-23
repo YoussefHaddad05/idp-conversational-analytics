@@ -1,12 +1,12 @@
-"""Bidirectional vanilla (Elman) RNN tagger, the neural baseline of the benchmark.
+"""BiRNN-CRF sequence tagger: `BiLSTMCRF` with a vanilla (Elman) recurrent cell.
 
-    word + char + lexical embedding -> BiRNN (tanh) -> linear -> softmax (or optional CRF)
+    word + char + lexical embedding -> BiRNN (tanh) -> linear -> CRF
 
 The recurrence h_t = tanh(W x_t + U h_{t-1} + b) has no gates, so gradients shrink over long
 documents. That is the weakness the BiLSTM and BiGRU models are compared against.
 
-Everything except the recurrent cell is inherited from `BiLSTMCRF`, so the comparison between
-the two models is about the cell and the output layer, not about different surrounding code.
+Everything except the recurrent cell is inherited from `BiLSTMCRF`, so a difference in scores
+comes from the cell, not from different surrounding code.
 """
 
 from __future__ import annotations
@@ -20,13 +20,13 @@ from torch import nn
 from idp_analytics.models.neural.bilstm_crf import BiLSTMCRF
 
 
-class BiRNNTagger(BiLSTMCRF):
-    """`BiLSTMCRF` with a vanilla `nn.RNN` cell and the CRF switched off by default."""
+class BiRNNCRF(BiLSTMCRF):
+    """Word + Char-CNN (+ Lexical) -> Bidirectional vanilla RNN -> Linear-Chain CRF."""
 
-    MODEL_NAME = "rnn"
+    MODEL_NAME = "birnn_crf"
 
-    def __init__(self, *args: Any, use_crf: bool = False, **kwargs: Any) -> None:
-        super().__init__(*args, use_crf=use_crf, **kwargs)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
         # The parent's forward() runs whatever recurrent layer is stored in `self.lstm`.
         self.lstm = nn.RNN(
             input_size=self.lstm.input_size,

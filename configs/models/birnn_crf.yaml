@@ -1,10 +1,10 @@
 # =============================================================================
-# BiRNN Sequence Labeling Configuration
+# BiRNN-CRF Sequence Labeling Configuration
 # =============================================================================
-# Same values as bilstm_crf.yaml except `name` and `use_crf`, to keep the comparison fair.
+# Same values as bilstm_crf.yaml, so the recurrent cell is the only difference between the two.
 
 model:
-  name: rnn
+  name: birnn_crf
   word_emb_dim: 128
   char_emb_dim: 32
   char_num_filters: 64
@@ -16,7 +16,7 @@ model:
   word_dropout: 0.25
   use_lexical_features: true
   lexical_proj_dim: 32
-  use_crf: false  # true adds the shared CRF, for a cell-only comparison with BiLSTM-CRF
+  use_crf: true
   use_iob2_constraints: true
   use_layer_norm: true
   use_locked_dropout: true

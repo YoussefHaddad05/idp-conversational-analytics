@@ -33,7 +33,7 @@ from idp_analytics.evaluation.metrics import (
 from idp_analytics.models.hmm.model import HMMConfig, HMMTagger
 from idp_analytics.models.neural.augmentation import SpanShuffleDataset
 from idp_analytics.models.neural.bilstm_crf import BiLSTMCRF
-from idp_analytics.models.neural.rnn import BiRNNTagger
+from idp_analytics.models.neural.rnn import BiRNNCRF
 from idp_analytics.models.neural.trainer import (
     NeuralSequenceTrainer,
     build_rare_entity_sample_weights,
@@ -263,9 +263,9 @@ def train_bilstm_crf(
     return result
 
 
-def train_rnn(cfg: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    """Train and evaluate the BiRNN baseline with the same pipeline as BiLSTM-CRF."""
-    return train_bilstm_crf(cfg, **kwargs, model_cls=BiRNNTagger, model_name=BiRNNTagger.MODEL_NAME)
+def train_birnn_crf(cfg: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """Train and evaluate the BiRNN-CRF baseline with the same pipeline as BiLSTM-CRF."""
+    return train_bilstm_crf(cfg, **kwargs, model_cls=BiRNNCRF, model_name=BiRNNCRF.MODEL_NAME)
 
 
 def train_hmm(
@@ -326,14 +326,14 @@ def train_hmm(
 # Teammates can register additional runners (`bigru_crf`, `bert`, `layoutlmv3`) here
 MODEL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
     "bilstm_crf": train_bilstm_crf,
+    "birnn_crf": train_birnn_crf,
     "hmm": train_hmm,
-    "rnn": train_rnn,
 }
 
 DEFAULT_CONFIGS: dict[str, str] = {
     "bilstm_crf": "configs/models/bilstm_crf.yaml",
+    "birnn_crf": "configs/models/birnn_crf.yaml",
     "hmm": "configs/models/hmm.yaml",
-    "rnn": "configs/models/rnn.yaml",
 }
 
 

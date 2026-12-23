@@ -1,4 +1,4 @@
-"""End-to-end smoke tests for the `hmm` and `rnn` entries in scripts/train.py."""
+"""End-to-end smoke tests for the `hmm` and `birnn_crf` entries in scripts/train.py."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from idp_analytics.config import resolve_path
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("model", ["hmm", "rnn"])
+@pytest.mark.parametrize("model", ["hmm", "birnn_crf"])
 def test_train_cli_smoke(model: str, tmp_path: Path) -> None:
     if not resolve_path("data/processed/train.parquet").exists():
         pytest.skip("Processed Parquets not found locally; skipping end-to-end smoke test.")
