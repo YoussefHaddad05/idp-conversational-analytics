@@ -281,8 +281,10 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         ckpt = torch.load(resolved, map_location=target_device, weights_only=False)
 
         cfg = dict(ckpt["model_config"])
-        model = cls(**cfg)
-        model.load_state_dict(ckpt["model_state_dict"])
+        state_dict = ckpt["model_state_dict"]
+        class_weights = state_dict.get("class_weights")
+        model = cls(**cfg, class_weights=class_weights)
+        model.load_state_dict(state_dict)
         model.to(target_device)
         model.eval()
 
