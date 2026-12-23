@@ -1,0 +1,271 @@
+"""Unified CLI entrypoint for training and evaluating sequence-labeling models.
+
+Usage:
+    python scripts/train.py --model bilstm_crf --config configs/models/bilstm_crf.yaml --split inter
+    python scripts/train.py --model bilstm_crf --smoke-test --max-epochs 2
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from torch.utils.data import DataLoader
+
+from idp_analytics.config import load_base_config, load_dataset_config, load_yaml
+from idp_analytics.data import (
+    InvoiceSequenceDataset,
+    Vocabulary,
+    collate_sequence_batch,
+    compute_class_weights,
+    load_labels_json,
+    load_text_split,
+)
+from idp_analytics.evaluation.metrics import build_benchmark_summary
+from idp_analytics.models.neural.bilstm_crf import BiLSTMCRF
+from idp_analytics.models.neural.trainer import NeuralSequenceTrainer, set_seed
+
+logger = logging.getLogger(__name__)
+
+
+def _build_neural_loaders(
+    split_mode: str,
+    min_word_freq: int,
+    lowercase_words: bool,
+    max_word_len: int,
+    batch_size: int,
+    num_workers: int,
+    smoke_test: bool,
+) -> tuple[Vocabulary, DataLoader[Any], DataLoader[Any], DataLoader[Any], dict[str, Any]]:
+    ds_cfg = load_dataset_config()
+    labels_cfg = load_labels_json(ds_cfg.outputs.labels_path)
+
+    tr_ids, tr_toks, _, _, tr_labels = load_text_split("train", split_mode=split_mode, dataset_config=ds_cfg)
+    va_ids, va_toks, _, _, va_labels = load_text_split("val", split_mode=split_mode, dataset_config=ds_cfg)
+    te_ids, te_toks, _, _, te_labels = load_text_split("test", split_mode=split_mode, dataset_config=ds_cfg)
+
+    if smoke_test:
+        tr_ids, tr_toks, tr_labels = tr_ids[:64], tr_toks[:64], tr_labels[:64]
+        va_ids, va_toks, va_labels = va_ids[:32], va_toks[:32], va_labels[:32]
+        te_ids, te_toks, te_labels = te_ids[:32], te_toks[:32], te_labels[:32]
+        num_workers = 0
+
+    # Fit vocabulary strictly on training tokens (zero leakage)
+    vocab = Vocabulary.from_tokens(
+        tr_toks,
+        min_freq=min_word_freq,
+        lowercase_words=lowercase_words,
+    )
+
+    train_ds = InvoiceSequenceDataset(
+        tr_toks, tr_labels, vocab=vocab, sample_ids=tr_ids, max_word_len=max_word_len
+    )
+    val_ds = InvoiceSequenceDataset(
+        va_toks, va_labels, vocab=vocab, sample_ids=va_ids, max_word_len=max_word_len
+    )
+    test_ds = InvoiceSequenceDataset(
+        te_toks, te_labels, vocab=vocab, sample_ids=te_ids, max_word_len=max_word_len
+    )
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        collate_fn=collate_sequence_batch,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        collate_fn=collate_sequence_batch,
+    )
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        collate_fn=collate_sequence_batch,
+    )
+    return vocab, train_loader, val_loader, test_loader, labels_cfg
+
+
+def train_bilstm_crf(
+    cfg: dict[str, Any],
+    *,
+    split_mode: str,
+    output_dir: Path,
+    metrics_dir: Path,
+    max_epochs: int | None,
+    batch_size: int | None,
+    smoke_test: bool,
+    device: str,
+) -> dict[str, Any]:
+    """Train and evaluate BiLSTM-CRF using NeuralSequenceTrainer."""
+    base_cfg = load_base_config()
+    ds_cfg = load_dataset_config()
+    m_cfg = cfg["model"]
+    t_cfg = cfg["training"]
+
+    seed = int(t_cfg.get("seed", base_cfg.project.seed))
+    set_seed(seed)
+
+    eff_batch_size = batch_size or int(t_cfg.get("batch_size", 32))
+    eff_epochs = max_epochs or int(t_cfg.get("max_epochs", 25))
+    if smoke_test and max_epochs is None:
+        eff_epochs = 2
+
+    vocab, train_loader, val_loader, test_loader, labels_cfg = _build_neural_loaders(
+        split_mode=split_mode,
+        min_word_freq=int(t_cfg.get("min_word_freq", 2)),
+        lowercase_words=bool(t_cfg.get("lowercase_words", False)),
+        max_word_len=int(t_cfg.get("max_word_len", 32)),
+        batch_size=eff_batch_size,
+        num_workers=0 if smoke_test else int(base_cfg.runtime.num_workers),
+        smoke_test=smoke_test,
+    )
+
+    class_weights = None
+    if bool(t_cfg.get("use_class_weights", False)):
+        class_weights = compute_class_weights(
+            train_parquet_path=ds_cfg.outputs.processed_train,
+            num_labels=int(labels_cfg["num_labels"]),
+            max_weight=float(t_cfg.get("max_class_weight", 10.0)),
+        )
+
+    model = BiLSTMCRF(
+        vocab_size=vocab.num_words,
+        char_vocab_size=vocab.num_chars,
+        num_labels=int(labels_cfg["num_labels"]),
+        word_emb_dim=int(m_cfg.get("word_emb_dim", 128)),
+        char_emb_dim=int(m_cfg.get("char_emb_dim", 32)),
+        char_num_filters=int(m_cfg.get("char_num_filters", 64)),
+        char_kernel_sizes=m_cfg.get("char_kernel_sizes", [3, 4, 5]),
+        use_char_cnn=bool(m_cfg.get("use_char_cnn", True)),
+        hidden_dim=int(m_cfg.get("hidden_dim", 256)),
+        num_layers=int(m_cfg.get("num_layers", 2)),
+        dropout=float(m_cfg.get("dropout", 0.3)),
+        use_crf=bool(m_cfg.get("use_crf", True)),
+        class_weights=class_weights,
+    )
+    model.attach_artifacts(
+        vocab=vocab,
+        label2id=labels_cfg["label2id"],
+        id2label=labels_cfg["id2label"],
+    )
+
+    trainer = NeuralSequenceTrainer(
+        model=model,
+        vocab=vocab,
+        label2id=labels_cfg["label2id"],
+        id2label=labels_cfg["id2label"],
+        model_name="bilstm_crf",
+        model_config=model.model_config(),
+        split_mode=split_mode,
+        lr=float(t_cfg.get("lr", 1e-3)),
+        weight_decay=float(t_cfg.get("weight_decay", 1e-4)),
+        max_grad_norm=float(t_cfg.get("max_grad_norm", 5.0)),
+        max_epochs=eff_epochs,
+        patience=int(t_cfg.get("patience", 5)),
+        device=device,
+        use_amp=bool(t_cfg.get("use_amp", base_cfg.runtime.use_amp)),
+        seed=seed,
+    )
+
+    result = trainer.fit(
+        train_loader=train_loader,
+        val_loader=val_loader,
+        test_loader=test_loader,
+        checkpoint_dir=output_dir,
+        metrics_dir=metrics_dir,
+    )
+    build_benchmark_summary(
+        metrics_dir=metrics_dir,
+        out_csv=metrics_dir.parent / "benchmark_summary.csv",
+        out_json=metrics_dir.parent / "benchmark_summary.json",
+    )
+    return result
+
+
+# Teammates can register additional runners (`hmm`, `rnn`, `bigru_crf`, `bert`, `layoutlmv3`) here
+MODEL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
+    "bilstm_crf": train_bilstm_crf,
+}
+
+DEFAULT_CONFIGS: dict[str, str] = {
+    "bilstm_crf": "configs/models/bilstm_crf.yaml",
+}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train and evaluate an IDP sequence tagger.")
+    parser.add_argument(
+        "--model",
+        required=True,
+        choices=sorted(MODEL_REGISTRY.keys()),
+        help="Model architecture key from MODEL_REGISTRY.",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional path to model YAML config (defaults to configs/models/<model>.yaml).",
+    )
+    parser.add_argument(
+        "--split",
+        default=None,
+        choices=["inter", "intra"],
+        help="Override split protocol (`inter` or `intra`).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="checkpoints",
+        help="Root directory where `<model>/best_model.pt` will be saved.",
+    )
+    parser.add_argument(
+        "--metrics-dir",
+        default="reports/metrics",
+        help="Directory where `<model>_<split>.json` metrics will be saved.",
+    )
+    parser.add_argument("--max-epochs", type=int, default=None, help="Override max_epochs.")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override batch_size.")
+    parser.add_argument("--device", default="auto", help="Runtime device (`auto`, `cpu`, `cuda`).")
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Run a fast local CPU smoke test on 64 train / 32 val / 32 test invoices.",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    base_cfg = load_base_config()
+    logging.basicConfig(
+        level=getattr(logging, base_cfg.logging.level.upper(), logging.INFO),
+        format=base_cfg.logging.format,
+    )
+
+    config_path = args.config or DEFAULT_CONFIGS[args.model]
+    cfg = load_yaml(config_path)
+    split_mode = args.split or str(cfg.get("training", {}).get("split_mode", "inter"))
+
+    runner = MODEL_REGISTRY[args.model]
+    logger.info("Starting training run: model=%s | split=%s | smoke=%s", args.model, split_mode, args.smoke_test)
+    runner(
+        cfg,
+        split_mode=split_mode,
+        output_dir=Path(args.output_dir),
+        metrics_dir=Path(args.metrics_dir),
+        max_epochs=args.max_epochs,
+        batch_size=args.batch_size,
+        smoke_test=args.smoke_test,
+        device=args.device,
+    )
+
+
+if __name__ == "__main__":
+    main()
