@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import itertools
 import json
+import random
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
 import torch
+from torch.utils.data import DataLoader
 
 from idp_analytics.config import resolve_path
 from idp_analytics.data.pytorch_dataset import (
@@ -23,9 +26,20 @@ from idp_analytics.evaluation.metrics import (
     save_metrics_report,
 )
 from idp_analytics.models.base import count_parameters
+from idp_analytics.models.neural.augmentation import SpanShuffleDataset, permute_bio_chunks
 from idp_analytics.models.neural.bilstm_crf import BiLSTMCRF
 from idp_analytics.models.neural.crf import LinearChainCRF, build_iob2_constraint_masks
-from idp_analytics.models.neural.embeddings import WordCharEmbedding, extract_lexical_features
+from idp_analytics.models.neural.embeddings import (
+    LockedDropout,
+    WordCharEmbedding,
+    extract_lexical_features,
+)
+from idp_analytics.models.neural.trainer import (
+    ModelEMA,
+    NeuralSequenceTrainer,
+    build_rare_entity_sample_weights,
+    compute_balanced_class_weights,
+)
 
 
 @pytest.mark.unit
@@ -443,3 +457,206 @@ def test_bilstm_crf_v2_roundtrip_and_v1_backcompat(tmp_path: Path) -> None:
         v1_loaded = BiLSTMCRF.load(v1_path, device="cpu")
         v1_preds = v1_loaded.predict([["INVOICE", "TOTAL", "828.69", "EUR"]])
         assert v1_preds == [["O", "B-TOTAL", "I-TOTAL", "I-TOTAL"]]
+
+
+@pytest.mark.unit
+def test_permute_bio_chunks_and_span_shuffle_dataset() -> None:
+    id2label = {
+        "0": "O",
+        "1": "B-TOTAL",
+        "2": "I-TOTAL",
+        "3": "B-SELLER_NAME",
+        "4": "I-SELLER_NAME",
+    }
+    tokens = ["INVOICE", "Acme", "LLC", "Note", "TOTAL", "100", "EUR"]
+    label_ids = [0, 3, 4, 0, 1, 2, 2]
+    word_ids = [10, 11, 12, 13, 14, 15, 16]
+    char_ids = [[i] for i in range(len(tokens))]
+
+    seen_orders = set()
+    for seed in range(20):
+        rng = random.Random(seed)
+        w, c, y, t = permute_bio_chunks(word_ids, char_ids, label_ids, tokens, id2label, rng)
+        seen_orders.add(tuple(t))
+        assert len(w) == len(c) == len(y) == len(t) == len(tokens)
+        assert Counter(t) == Counter(tokens)
+        assert Counter(y) == Counter(label_ids)
+
+        # Verify valid IOB2 and intact spans
+        tags = [id2label[str(idx)] for idx in y]
+        for idx, tag in enumerate(tags):
+            if tag.startswith("I-"):
+                ent = tag[2:]
+                assert idx > 0 and tags[idx - 1] in {f"B-{ent}", f"I-{ent}"}
+        # 'Acme LLC' and 'TOTAL 100 EUR' must remain contiguous in exact order
+        joined = " ".join(t)
+        assert "Acme LLC" in joined
+        assert "TOTAL 100 EUR" in joined
+
+    assert len(seen_orders) > 1
+
+    vocab = Vocabulary.from_tokens([tokens], min_freq=1)
+    base_ds = InvoiceSequenceDataset([tokens], [label_ids], vocab=vocab)
+    aug_ds = SpanShuffleDataset(base_ds, id2label=id2label, shuffle_prob=1.0, seed=42)
+    sample = aug_ds[0]
+    assert sample["length"] == len(tokens)
+    assert "Acme LLC" in " ".join(sample["tokens"])
+
+
+@pytest.mark.unit
+def test_locked_dropout_timestep_consistency_and_eval_identity() -> None:
+    torch.manual_seed(42)
+    drop = LockedDropout(p=0.5)
+    x = torch.ones((2, 5, 16), dtype=torch.float32)
+
+    drop.train()
+    y_train = drop(x)
+    # Every timestep t must have the exact same zero/non-zero channel mask for each batch item
+    zero_mask_t0 = y_train[:, 0, :] == 0
+    for t in range(1, 5):
+        assert torch.equal(y_train[:, t, :] == 0, zero_mask_t0)
+    assert (zero_mask_t0.any()) and ((~zero_mask_t0).any())
+
+    drop.eval()
+    y_eval = drop(x)
+    assert torch.equal(y_eval, x)
+
+
+@pytest.mark.unit
+def test_joint_crf_aux_ce_with_layer_norm_and_locked_dropout(tmp_path: Path) -> None:
+    tokens_list = [["INVOICE", "TOTAL", "828.69", "EUR"]]
+    label_ids_list = [[0, 3, 4, 4]]
+    vocab = Vocabulary.from_tokens(tokens_list, min_freq=1)
+    ds = InvoiceSequenceDataset(tokens_list, label_ids_list, vocab=vocab)
+    batch = collate_sequence_batch([ds[0]])
+
+    id2label = {str(i): "O" if i == 0 else ("B-TOTAL" if i == 3 else ("I-TOTAL" if i == 4 else f"B-E{i}")) for i in range(21)}
+    label2id = {v: int(k) for k, v in id2label.items()}
+    weights = torch.ones(21, dtype=torch.float32) * 1.5
+
+    model = BiLSTMCRF(
+        vocab_size=vocab.num_words,
+        char_vocab_size=vocab.num_chars,
+        num_labels=21,
+        word_emb_dim=16,
+        char_emb_dim=8,
+        char_num_filters=8,
+        char_kernel_sizes=(2, 3),
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.2,
+        word_dropout=0.1,
+        use_lexical_features=True,
+        lexical_proj_dim=16,
+        use_crf=True,
+        use_iob2_constraints=True,
+        use_layer_norm=True,
+        use_locked_dropout=True,
+        aux_ce_weight=0.35,
+        aux_ce_label_smoothing=0.05,
+        id2label=id2label,
+        class_weights=weights,
+    )
+    model.attach_artifacts(vocab=vocab, label2id=label2id, id2label=id2label)
+
+    loss = model.compute_loss(batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert model.lstm_layer_norm is not None
+    assert model.lstm_layer_norm.weight.grad is not None
+    assert model.embedding.layer_norm is not None
+    assert model.embedding.layer_norm.weight.grad is not None
+
+    ckpt_path = model.save(tmp_path / "v3_bilstm")
+    loaded = BiLSTMCRF.load(ckpt_path, device="cpu")
+    assert loaded.use_layer_norm is True
+    assert loaded.use_locked_dropout is True
+    assert loaded.aux_ce_weight == pytest.approx(0.35)
+    assert loaded.aux_ce_label_smoothing == pytest.approx(0.05)
+    assert loaded.class_weights is not None and torch.allclose(loaded.class_weights, weights)
+    preds = loaded.predict(tokens_list)
+    assert len(preds) == 1 and len(preds[0]) == 4
+
+
+@pytest.mark.unit
+def test_ema_balanced_weights_rare_sampler_cosine_and_min_epochs(tmp_path: Path) -> None:
+    id2label = {"0": "O", "1": "B-COMMON", "2": "B-RARE"}
+    label2id = {v: int(k) for k, v in id2label.items()}
+    # 5 docs with COMMON, 1 doc with RARE
+    train_labels = [
+        [0, 1, 0],
+        [0, 1, 0],
+        [0, 1, 0],
+        [0, 1, 0],
+        [0, 1, 0],
+        [0, 2, 0],
+    ]
+    cw = compute_balanced_class_weights(train_labels, num_labels=3, min_w=0.5, max_w=4.0)
+    assert cw.shape == (3,)
+    assert torch.isfinite(cw).all()
+    assert cw[2] > cw[1] > cw[0]
+    assert cw[0] >= 0.5 and cw[2] <= 4.0
+
+    sw = build_rare_entity_sample_weights(train_labels, id2label=id2label, max_weight=4.0)
+    assert len(sw) == 6
+    assert sw[5] > sw[0] and sw[5] <= 4.0
+
+    tokens_list = [["a", "b", "c"]] * 6
+    vocab = Vocabulary.from_tokens(tokens_list, min_freq=1)
+    ds = InvoiceSequenceDataset(tokens_list, train_labels, vocab=vocab)
+    loader = DataLoader(ds, batch_size=2, shuffle=False, collate_fn=collate_sequence_batch)
+
+    model = BiLSTMCRF(
+        vocab_size=vocab.num_words,
+        char_vocab_size=vocab.num_chars,
+        num_labels=3,
+        word_emb_dim=8,
+        char_emb_dim=4,
+        char_num_filters=4,
+        char_kernel_sizes=(2,),
+        hidden_dim=8,
+        num_layers=1,
+        dropout=0.1,
+        use_crf=True,
+        use_iob2_constraints=True,
+        id2label=id2label,
+    )
+    ema = ModelEMA(model, decay=0.9)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(1.0)
+    ema.update(model)
+    with ema.apply_to(model):
+        for name, p in model.named_parameters():
+            if name in ema.shadow:
+                assert torch.allclose(p, ema.shadow[name])
+
+    trainer = NeuralSequenceTrainer(
+        model=model,
+        vocab=vocab,
+        label2id=label2id,
+        id2label=id2label,
+        model_name="bilstm_crf",
+        model_config=model.model_config(),
+        lr=1e-3,
+        crf_weight_decay=0.05,
+        max_epochs=4,
+        min_epochs=3,
+        patience=1,
+        scheduler_type="cosine",
+        warmup_ratio=0.25,
+        min_lr_ratio=0.01,
+        ema_decay=0.99,
+        device="cpu",
+        use_amp=False,
+    )
+    res = trainer.fit(
+        train_loader=loader,
+        val_loader=loader,
+        test_loader=None,
+        checkpoint_dir=tmp_path / "ckpts",
+        metrics_dir=tmp_path / "metrics",
+    )
+    # Even with patience=1, min_epochs=3 prevents stopping before epoch 3
+    assert len(res["history"]) >= 3
+    assert "val_greedy_micro_f1" in res["history"][0]

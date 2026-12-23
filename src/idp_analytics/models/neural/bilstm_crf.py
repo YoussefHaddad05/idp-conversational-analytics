@@ -17,6 +17,7 @@ from idp_analytics.models.base import BaseSequenceTagger
 from idp_analytics.models.neural.crf import LinearChainCRF
 from idp_analytics.models.neural.embeddings import (
     LEXICAL_FEATURE_DIM,
+    LockedDropout,
     WordCharEmbedding,
     extract_lexical_features,
 )
@@ -47,6 +48,10 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         lexical_proj_dim: int = 32,
         use_crf: bool = True,
         use_iob2_constraints: bool = False,
+        use_layer_norm: bool = False,
+        use_locked_dropout: bool = False,
+        aux_ce_weight: float = 0.0,
+        aux_ce_label_smoothing: float = 0.0,
         id2label: Mapping[int | str, str] | None = None,
         class_weights: torch.Tensor | None = None,
     ) -> None:
@@ -67,6 +72,10 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         self.lexical_proj_dim = lexical_proj_dim
         self.use_crf = use_crf
         self.use_iob2_constraints = use_iob2_constraints
+        self.use_layer_norm = bool(use_layer_norm)
+        self.use_locked_dropout = bool(use_locked_dropout)
+        self.aux_ce_weight = float(aux_ce_weight)
+        self.aux_ce_label_smoothing = float(aux_ce_label_smoothing)
 
         self.embedding = WordCharEmbedding(
             vocab_size=vocab_size,
@@ -82,6 +91,8 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
             use_lexical_features=use_lexical_features,
             lexical_feat_dim=LEXICAL_FEATURE_DIM,
             lexical_proj_dim=lexical_proj_dim,
+            use_layer_norm=self.use_layer_norm,
+            use_locked_dropout=self.use_locked_dropout,
         )
         self.lstm = nn.LSTM(
             input_size=self.embedding.output_dim,
@@ -91,7 +102,12 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
             bidirectional=True,
             dropout=dropout if num_layers > 1 else 0.0,
         )
-        self.out_dropout = nn.Dropout(dropout)
+        self.lstm_layer_norm: nn.LayerNorm | None = (
+            nn.LayerNorm(hidden_dim * 2) if self.use_layer_norm else None
+        )
+        self.out_dropout: nn.Module = (
+            LockedDropout(dropout) if self.use_locked_dropout else nn.Dropout(dropout)
+        )
         self.classifier = nn.Linear(hidden_dim * 2, num_labels)
 
         if use_crf:
@@ -131,6 +147,10 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
             "lexical_proj_dim": self.lexical_proj_dim,
             "use_crf": self.use_crf,
             "use_iob2_constraints": self.use_iob2_constraints,
+            "use_layer_norm": self.use_layer_norm,
+            "use_locked_dropout": self.use_locked_dropout,
+            "aux_ce_weight": self.aux_ce_weight,
+            "aux_ce_label_smoothing": self.aux_ce_label_smoothing,
         }
 
     def attach_artifacts(
@@ -179,10 +199,12 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
             batch_first=True,
             total_length=word_ids.shape[1],
         )
+        if self.lstm_layer_norm is not None:
+            lstm_out = self.lstm_layer_norm(lstm_out)
         return self.classifier(self.out_dropout(lstm_out))
 
     def compute_loss(self, batch: Mapping[str, Any]) -> torch.Tensor:
-        """Compute CRF negative log-likelihood (or masked cross-entropy when `use_crf=False`)."""
+        """Compute CRF NLL (+ optional auxiliary calibrated CE) or pure CE when `use_crf=False`."""
         emissions = self.forward(
             batch["word_ids"],
             batch["char_ids"],
@@ -192,16 +214,27 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         )
         mask = batch["attention_mask"].bool()
         tags = batch["label_ids"]
+        targets = torch.where(mask, tags, torch.full_like(tags, -100))
 
         if self.use_crf and self.crf is not None:
-            return self.crf.neg_log_likelihood(emissions, tags, mask=mask)
+            crf_loss = self.crf.neg_log_likelihood(emissions, tags, mask=mask)
+            if self.aux_ce_weight > 0.0:
+                ce_loss = F.cross_entropy(
+                    emissions.float().view(-1, self.num_labels),
+                    targets.view(-1),
+                    weight=self.class_weights,
+                    ignore_index=-100,
+                    label_smoothing=self.aux_ce_label_smoothing,
+                )
+                return crf_loss + self.aux_ce_weight * ce_loss
+            return crf_loss
 
-        targets = torch.where(mask, tags, torch.full_like(tags, -100))
         return F.cross_entropy(
-            emissions.view(-1, self.num_labels),
+            emissions.float().view(-1, self.num_labels),
             targets.view(-1),
             weight=self.class_weights,
             ignore_index=-100,
+            label_smoothing=self.aux_ce_label_smoothing,
         )
 
     @torch.no_grad()
@@ -219,6 +252,20 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         if self.use_crf and self.crf is not None:
             return self.crf.decode(emissions, mask=mask)
 
+        preds = emissions.argmax(dim=-1)
+        lengths = batch["lengths"].tolist()
+        return [preds[i, : int(length)].tolist() for i, length in enumerate(lengths)]
+
+    @torch.no_grad()
+    def decode_greedy(self, batch: Mapping[str, Any]) -> list[list[int]]:
+        """Decode raw emission argmax IDs (diagnostic for emission calibration)."""
+        emissions = self.forward(
+            batch["word_ids"],
+            batch["char_ids"],
+            batch["lengths"],
+            tokens=batch.get("tokens"),
+            lexical_features=batch.get("lexical_features"),
+        )
         preds = emissions.argmax(dim=-1)
         lengths = batch["lengths"].tolist()
         return [preds[i, : int(length)].tolist() for i, length in enumerate(lengths)]
@@ -326,7 +373,7 @@ class BiLSTMCRF(nn.Module, BaseSequenceTagger):
         device: str = "auto",
         **kwargs: Any,
     ) -> BiLSTMCRF:
-        """Restore a saved BiLSTMCRF checkpoint from disk (v1 and v2 compatible)."""
+        """Restore a saved BiLSTMCRF checkpoint from disk (v1, v2, and v3 compatible)."""
         resolved = resolve_path(checkpoint_path)
         if resolved.is_dir():
             resolved = resolved / "best_model.pt"

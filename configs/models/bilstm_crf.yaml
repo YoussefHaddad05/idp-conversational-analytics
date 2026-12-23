@@ -1,5 +1,5 @@
 # =============================================================================
-# BiLSTM-CRF Sequence Labeling Configuration (v2: IOB2 CRF + Lexical + WordDrop)
+# BiLSTM-CRF Sequence Labeling Configuration
 # =============================================================================
 
 model:
@@ -12,24 +12,38 @@ model:
   hidden_dim: 256
   num_layers: 2
   dropout: 0.35
-  word_dropout: 0.20
+  word_dropout: 0.25
   use_lexical_features: true
   lexical_proj_dim: 32
   use_crf: true
   use_iob2_constraints: true
+  use_layer_norm: true
+  use_locked_dropout: true
+  aux_ce_weight: 0.35
+  aux_ce_label_smoothing: 0.05
 
 training:
   split_mode: inter
   batch_size: 32
   lr: 0.001
   weight_decay: 0.0001
+  crf_weight_decay: 0.05
   max_grad_norm: 5.0
-  max_epochs: 30
-  patience: 6
+  max_epochs: 25
+  min_epochs: 8
+  patience: 7
+  scheduler_type: cosine
+  warmup_ratio: 0.1
+  min_lr_ratio: 0.01
+  ema_decay: 0.995
   min_word_freq: 2
   lowercase_words: false
   max_word_len: 32
-  use_class_weights: false
-  max_class_weight: 10.0
+  use_balanced_class_weights: true
+  min_class_weight: 0.5
+  max_class_weight: 4.0
+  span_shuffle_prob: 0.35
+  balance_rare_entities: true
+  rare_entity_max_weight: 4.0
   use_amp: true
   seed: 42

@@ -1,4 +1,4 @@
-"""Shared word + Char-CNN + lexical shape embeddings for neural NER models."""
+"""Shared word + Char-CNN + lexical shape embeddings and LockedDropout."""
 
 from __future__ import annotations
 
@@ -13,6 +13,23 @@ from idp_analytics.data.pytorch_dataset import Vocabulary
 LEXICAL_FEATURE_DIM = 16
 _CURRENCY_CODES = frozenset({"USD", "EUR", "GBP", "INR", "AUD", "CAD"})
 _CURRENCY_SYMBOLS = ("$", "€", "£")
+
+
+class LockedDropout(nn.Module):
+    """Variational dropout applying an identical channel mask across all timesteps."""
+
+    def __init__(self, p: float = 0.3) -> None:
+        super().__init__()
+        if not 0.0 <= p < 1.0:
+            raise ValueError(f"Dropout probability must be in [0.0, 1.0), got {p}")
+        self.p = float(p)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.training or self.p == 0.0:
+            return x
+        keep_prob = 1.0 - self.p
+        mask = x.new_empty((x.shape[0], 1, x.shape[2])).bernoulli_(keep_prob) / keep_prob
+        return x * mask
 
 
 def extract_lexical_features(
@@ -98,6 +115,8 @@ class WordCharEmbedding(nn.Module):
         use_lexical_features: bool = False,
         lexical_feat_dim: int = LEXICAL_FEATURE_DIM,
         lexical_proj_dim: int = 32,
+        use_layer_norm: bool = False,
+        use_locked_dropout: bool = False,
     ) -> None:
         super().__init__()
         if not 0.0 <= word_dropout < 1.0:
@@ -112,7 +131,11 @@ class WordCharEmbedding(nn.Module):
         )
         self.use_char_cnn = bool(use_char_cnn and char_vocab_size > 0)
         self.use_lexical_features = bool(use_lexical_features)
-        self.dropout = nn.Dropout(dropout)
+        self.use_layer_norm = bool(use_layer_norm)
+        self.use_locked_dropout = bool(use_locked_dropout)
+        self.dropout: nn.Module = (
+            LockedDropout(dropout) if self.use_locked_dropout else nn.Dropout(dropout)
+        )
 
         total_dim = word_emb_dim
 
@@ -150,6 +173,9 @@ class WordCharEmbedding(nn.Module):
             self.lexical_proj = None
 
         self.output_dim = total_dim
+        self.layer_norm: nn.LayerNorm | None = (
+            nn.LayerNorm(self.output_dim) if self.use_layer_norm else None
+        )
 
     def _apply_word_dropout(self, word_ids: torch.Tensor) -> torch.Tensor:
         if not self.training or self.word_dropout <= 0.0:
@@ -188,4 +214,6 @@ class WordCharEmbedding(nn.Module):
             parts.append(self.lexical_proj(lexical_features))
 
         combined = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+        if self.layer_norm is not None:
+            combined = self.layer_norm(combined)
         return self.dropout(combined)

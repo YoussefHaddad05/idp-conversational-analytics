@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from idp_analytics.config import load_base_config, load_dataset_config, load_yaml
 from idp_analytics.data import (
@@ -25,8 +25,14 @@ from idp_analytics.data import (
     load_text_split,
 )
 from idp_analytics.evaluation.metrics import build_benchmark_summary
+from idp_analytics.models.neural.augmentation import SpanShuffleDataset
 from idp_analytics.models.neural.bilstm_crf import BiLSTMCRF
-from idp_analytics.models.neural.trainer import NeuralSequenceTrainer, set_seed
+from idp_analytics.models.neural.trainer import (
+    NeuralSequenceTrainer,
+    build_rare_entity_sample_weights,
+    compute_balanced_class_weights,
+    set_seed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +45,12 @@ def _build_neural_loaders(
     batch_size: int,
     num_workers: int,
     smoke_test: bool,
-) -> tuple[Vocabulary, DataLoader[Any], DataLoader[Any], DataLoader[Any], dict[str, Any]]:
+    *,
+    span_shuffle_prob: float = 0.0,
+    balance_rare_entities: bool = False,
+    rare_entity_max_weight: float = 4.0,
+    seed: int = 42,
+) -> tuple[Vocabulary, DataLoader[Any], DataLoader[Any], DataLoader[Any], dict[str, Any], list[list[int]]]:
     ds_cfg = load_dataset_config()
     labels_cfg = load_labels_json(ds_cfg.outputs.labels_path)
 
@@ -60,8 +71,18 @@ def _build_neural_loaders(
         lowercase_words=lowercase_words,
     )
 
-    train_ds = InvoiceSequenceDataset(
+    base_train_ds = InvoiceSequenceDataset(
         tr_toks, tr_labels, vocab=vocab, sample_ids=tr_ids, max_word_len=max_word_len
+    )
+    train_ds: Dataset[dict[str, Any]] = (
+        SpanShuffleDataset(
+            base_train_ds,
+            id2label=labels_cfg["id2label"],
+            shuffle_prob=span_shuffle_prob,
+            seed=seed,
+        )
+        if span_shuffle_prob > 0.0
+        else base_train_ds
     )
     val_ds = InvoiceSequenceDataset(
         va_toks, va_labels, vocab=vocab, sample_ids=va_ids, max_word_len=max_word_len
@@ -70,10 +91,26 @@ def _build_neural_loaders(
         te_toks, te_labels, vocab=vocab, sample_ids=te_ids, max_word_len=max_word_len
     )
 
+    train_sampler = None
+    train_shuffle = True
+    if balance_rare_entities:
+        sample_weights = build_rare_entity_sample_weights(
+            tr_labels,
+            id2label=labels_cfg["id2label"],
+            max_weight=rare_entity_max_weight,
+        )
+        train_sampler = WeightedRandomSampler(
+            weights=sample_weights,
+            num_samples=len(sample_weights),
+            replacement=True,
+        )
+        train_shuffle = False
+
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=train_shuffle,
+        sampler=train_sampler,
         num_workers=num_workers,
         collate_fn=collate_sequence_batch,
     )
@@ -91,7 +128,7 @@ def _build_neural_loaders(
         num_workers=num_workers,
         collate_fn=collate_sequence_batch,
     )
-    return vocab, train_loader, val_loader, test_loader, labels_cfg
+    return vocab, train_loader, val_loader, test_loader, labels_cfg, tr_labels
 
 
 def train_bilstm_crf(
@@ -119,7 +156,7 @@ def train_bilstm_crf(
     if smoke_test and max_epochs is None:
         eff_epochs = 2
 
-    vocab, train_loader, val_loader, test_loader, labels_cfg = _build_neural_loaders(
+    vocab, train_loader, val_loader, test_loader, labels_cfg, tr_labels = _build_neural_loaders(
         split_mode=split_mode,
         min_word_freq=int(t_cfg.get("min_word_freq", 2)),
         lowercase_words=bool(t_cfg.get("lowercase_words", False)),
@@ -127,10 +164,21 @@ def train_bilstm_crf(
         batch_size=eff_batch_size,
         num_workers=0 if smoke_test else int(base_cfg.runtime.num_workers),
         smoke_test=smoke_test,
+        span_shuffle_prob=float(t_cfg.get("span_shuffle_prob", 0.0)),
+        balance_rare_entities=bool(t_cfg.get("balance_rare_entities", False)),
+        rare_entity_max_weight=float(t_cfg.get("rare_entity_max_weight", 4.0)),
+        seed=seed,
     )
 
     class_weights = None
-    if bool(t_cfg.get("use_class_weights", False)):
+    if bool(t_cfg.get("use_balanced_class_weights", False)):
+        class_weights = compute_balanced_class_weights(
+            tr_labels,
+            num_labels=int(labels_cfg["num_labels"]),
+            min_w=float(t_cfg.get("min_class_weight", 0.5)),
+            max_w=float(t_cfg.get("max_class_weight", 4.0)),
+        )
+    elif bool(t_cfg.get("use_class_weights", False)):
         class_weights = compute_class_weights(
             train_parquet_path=ds_cfg.outputs.processed_train,
             num_labels=int(labels_cfg["num_labels"]),
@@ -154,6 +202,10 @@ def train_bilstm_crf(
         lexical_proj_dim=int(m_cfg.get("lexical_proj_dim", 32)),
         use_crf=bool(m_cfg.get("use_crf", True)),
         use_iob2_constraints=bool(m_cfg.get("use_iob2_constraints", False)),
+        use_layer_norm=bool(m_cfg.get("use_layer_norm", False)),
+        use_locked_dropout=bool(m_cfg.get("use_locked_dropout", False)),
+        aux_ce_weight=float(m_cfg.get("aux_ce_weight", 0.0)),
+        aux_ce_label_smoothing=float(m_cfg.get("aux_ce_label_smoothing", 0.0)),
         id2label=labels_cfg["id2label"],
         class_weights=class_weights,
     )
@@ -173,9 +225,15 @@ def train_bilstm_crf(
         split_mode=split_mode,
         lr=float(t_cfg.get("lr", 1e-3)),
         weight_decay=float(t_cfg.get("weight_decay", 1e-4)),
+        crf_weight_decay=float(t_cfg.get("crf_weight_decay", 0.0)),
         max_grad_norm=float(t_cfg.get("max_grad_norm", 5.0)),
         max_epochs=eff_epochs,
+        min_epochs=1 if smoke_test else int(t_cfg.get("min_epochs", 1)),
         patience=int(t_cfg.get("patience", 5)),
+        scheduler_type=str(t_cfg.get("scheduler_type", "plateau")),
+        warmup_ratio=float(t_cfg.get("warmup_ratio", 0.1)),
+        min_lr_ratio=float(t_cfg.get("min_lr_ratio", 0.01)),
+        ema_decay=float(t_cfg.get("ema_decay", 0.0)),
         device=device,
         use_amp=bool(t_cfg.get("use_amp", base_cfg.runtime.use_amp)),
         seed=seed,
