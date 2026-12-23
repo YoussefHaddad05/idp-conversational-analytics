@@ -1,0 +1,86 @@
+{
+  "model_name": "bilstm_crf",
+  "split_name": "test",
+  "split_mode": "inter",
+  "num_docs": 1400,
+  "micro_precision": 0.861169,
+  "micro_recall": 0.825,
+  "micro_f1": 0.842697,
+  "macro_f1": 0.745438,
+  "support_filtered_macro_f1": 0.828264,
+  "zero_support_entities": [
+    "SELLER_SITE"
+  ],
+  "exact_match_doc_accuracy": 0.285714,
+  "avg_latency_ms": 14.1558,
+  "p95_latency_ms": 17.4157,
+  "param_count": 4335352,
+  "checkpoint_size_mb": 16.7918,
+  "per_entity": {
+    "SELLER_SITE": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "support": 0
+    },
+    "TOTAL": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 1200
+    },
+    "TOTAL_WORDS": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 1000
+    },
+    "INVOICE_DATE": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 1400
+    },
+    "DUE_DATE": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 800
+    },
+    "BUYER": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 600
+    },
+    "SELLER_NAME": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "support": 1000
+    },
+    "BILL_TO": {
+      "precision": 0.666667,
+      "recall": 0.666667,
+      "f1": 0.666667,
+      "support": 600
+    },
+    "SHIP_TO": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 200
+    },
+    "INVOICE_NUMBER": {
+      "precision": 0.746826,
+      "recall": 0.833333,
+      "f1": 0.787712,
+      "support": 1200
+    }
+  },
+  "metadata": {
+    "best_epoch": 14,
+    "best_val_support_filtered_macro_f1": 0.81854,
+    "checkpoint_path": "/kaggle/working/idp-conversational-analytics/checkpoints/bilstm_crf/best_model.pt"
+  }
+}

@@ -1,0 +1,19 @@
+[
+  {
+    "model_name": "bilstm_crf",
+    "split_name": "test",
+    "split_mode": "inter",
+    "num_docs": 1400,
+    "micro_precision": 0.861169,
+    "micro_recall": 0.825,
+    "micro_f1": 0.842697,
+    "macro_f1": 0.745438,
+    "support_filtered_macro_f1": 0.828264,
+    "exact_match_doc_accuracy": 0.285714,
+    "avg_latency_ms": 14.1558,
+    "p95_latency_ms": 17.4157,
+    "param_count": 4335352,
+    "checkpoint_size_mb": 16.7918,
+    "zero_support_entities": "SELLER_SITE"
+  }
+]
