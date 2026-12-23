@@ -43,6 +43,21 @@ huggingface_cache/
 *.pkl
 *.joblib
 
+# Allow small sequence-model checkpoints (HMM / BiRNN / BiLSTM-CRF / BiGRU-CRF) in artifacts/checkpoints/
+# WARNING: Do NOT commit >50 MB Transformer checkpoints (BERT / LayoutLMv3) to regular Git;
+# distribute heavy Transformer weights via GitHub Releases or Hugging Face Hub instead.
+!artifacts/
+!artifacts/checkpoints/
+!artifacts/checkpoints/.gitkeep
+!artifacts/checkpoints/*_best_model.pt
+
+# Explicitly track benchmark metric reports
+!reports/
+!reports/metrics/
+!reports/metrics/*.json
+!reports/benchmark_summary.csv
+!reports/benchmark_summary.json
+
 # Local vector store & database persistence
 chroma_data/
 chroma_db/

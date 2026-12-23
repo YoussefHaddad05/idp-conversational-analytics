@@ -204,6 +204,36 @@ def test_bilstm_crf_forward_backward_decode_and_ce_ablation() -> None:
 
 
 @pytest.mark.unit
+def test_bilstm_crf_class_weights_save_and_reload(tmp_path: Path) -> None:
+    vocab = Vocabulary.from_tokens([["TOTAL", "828.69", "EUR"]], min_freq=1)
+    weights = torch.ones(21, dtype=torch.float32) * 2.5
+    model = BiLSTMCRF(
+        vocab_size=vocab.num_words,
+        char_vocab_size=vocab.num_chars,
+        num_labels=21,
+        word_emb_dim=16,
+        char_emb_dim=8,
+        char_num_filters=8,
+        char_kernel_sizes=(3,),
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.1,
+        use_crf=False,
+        class_weights=weights,
+    )
+    id2label = {str(i): "O" if i == 0 else f"B-ENT_{i}" for i in range(21)}
+    label2id = {v: int(k) for k, v in id2label.items()}
+    model.attach_artifacts(vocab=vocab, label2id=label2id, id2label=id2label)
+
+    ckpt_path = model.save(tmp_path / "weighted_bilstm")
+    loaded = BiLSTMCRF.load(ckpt_path, device="cpu")
+    assert loaded.class_weights is not None
+    assert torch.allclose(loaded.class_weights, weights)
+    preds = loaded.predict([["TOTAL", "828.69", "EUR"]])
+    assert len(preds) == 1 and len(preds[0]) == 3
+
+
+@pytest.mark.unit
 def test_train_cli_bilstm_crf_smoke_test(tmp_path: Path) -> None:
     if not resolve_path("data/processed/train.parquet").exists():
         pytest.skip("Processed Parquets not found locally; skipping end-to-end smoke test.")
