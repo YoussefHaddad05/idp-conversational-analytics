@@ -3,19 +3,19 @@
   "split_name": "test",
   "split_mode": "inter",
   "num_docs": 1400,
-  "micro_precision": 0.963974,
-  "micro_recall": 0.939875,
-  "micro_f1": 0.951772,
-  "macro_f1": 0.835916,
-  "support_filtered_macro_f1": 0.928795,
+  "micro_precision": 0.983375,
+  "micro_recall": 0.983375,
+  "micro_f1": 0.983375,
+  "macro_f1": 0.8867,
+  "support_filtered_macro_f1": 0.985222,
   "zero_support_entities": [
     "SELLER_SITE"
   ],
-  "exact_match_doc_accuracy": 0.802143,
-  "avg_latency_ms": 23.5416,
-  "p95_latency_ms": 28.7979,
-  "param_count": 4536664,
-  "checkpoint_size_mb": 17.5622,
+  "exact_match_doc_accuracy": 0.905,
+  "avg_latency_ms": 25.8837,
+  "p95_latency_ms": 31.6625,
+  "param_count": 4538520,
+  "checkpoint_size_mb": 17.5711,
   "per_entity": {
     "SELLER_SITE": {
       "precision": 0.0,
@@ -48,27 +48,27 @@
       "support": 800
     },
     "BUYER": {
-      "precision": 0.666667,
-      "recall": 0.666667,
-      "f1": 0.666667,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
       "support": 600
     },
     "SELLER_NAME": {
-      "precision": 0.929,
-      "recall": 0.929,
-      "f1": 0.929,
+      "precision": 0.867,
+      "recall": 0.867,
+      "f1": 0.867,
       "support": 1000
     },
     "BILL_TO": {
       "precision": 1.0,
-      "recall": 0.65,
-      "f1": 0.787879,
+      "recall": 1.0,
+      "f1": 1.0,
       "support": 600
     },
     "SHIP_TO": {
-      "precision": 0.952381,
+      "precision": 1.0,
       "recall": 1.0,
-      "f1": 0.97561,
+      "f1": 1.0,
       "support": 200
     },
     "INVOICE_NUMBER": {
@@ -79,8 +79,8 @@
     }
   },
   "metadata": {
-    "best_epoch": 2,
-    "best_val_support_filtered_macro_f1": 0.997997,
+    "best_epoch": 4,
+    "best_val_support_filtered_macro_f1": 1.0,
     "checkpoint_path": "/kaggle/working/idp-conversational-analytics/checkpoints/bilstm_crf/best_model.pt"
   }
 }

@@ -1,2 +1,2 @@
 model_name,split_name,split_mode,num_docs,micro_precision,micro_recall,micro_f1,macro_f1,support_filtered_macro_f1,exact_match_doc_accuracy,avg_latency_ms,p95_latency_ms,param_count,checkpoint_size_mb,zero_support_entities
-bilstm_crf,test,inter,1400,0.963974,0.939875,0.951772,0.835916,0.928795,0.802143,23.5416,28.7979,4536664,17.5622,SELLER_SITE
+bilstm_crf,test,inter,1400,0.983375,0.983375,0.983375,0.8867,0.985222,0.905,25.8837,31.6625,4538520,17.5711,SELLER_SITE
