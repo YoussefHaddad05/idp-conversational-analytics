@@ -24,7 +24,8 @@ from idp_analytics.evaluation.metrics import (
 )
 from idp_analytics.models.base import count_parameters
 from idp_analytics.models.neural.bilstm_crf import BiLSTMCRF
-from idp_analytics.models.neural.crf import LinearChainCRF
+from idp_analytics.models.neural.crf import LinearChainCRF, build_iob2_constraint_masks
+from idp_analytics.models.neural.embeddings import WordCharEmbedding, extract_lexical_features
 
 
 @pytest.mark.unit
@@ -281,3 +282,164 @@ def test_train_cli_bilstm_crf_smoke_test(tmp_path: Path) -> None:
     preds = loaded.predict([["TOTAL", "828.69", "EUR"]])
     assert len(preds) == 1
     assert len(preds[0]) == 3
+
+
+@pytest.mark.unit
+def test_crf_iob2_constraints_block_illegal_transitions() -> None:
+    id2label = {
+        0: "O",
+        1: "B-BILL_TO",
+        2: "I-BILL_TO",
+        3: "B-BUYER",
+        4: "I-BUYER",
+        5: "B-INVOICE_NUMBER",
+        6: "I-INVOICE_NUMBER",
+    }
+    allowed_start, allowed_trans = build_iob2_constraint_masks(id2label)
+    assert allowed_start.tolist() == [True, True, False, True, False, True, False]
+    assert not allowed_trans[0, 6].item()  # O -> I-INVOICE_NUMBER blocked
+    assert not allowed_trans[1, 4].item()  # B-BILL_TO -> I-BUYER blocked
+    assert allowed_trans[1, 1].item()  # B-BILL_TO -> B-BILL_TO allowed
+    assert allowed_trans[1, 2].item()  # B-BILL_TO -> I-BILL_TO allowed
+
+    crf = LinearChainCRF(num_tags=7, id2label=id2label)
+    with torch.no_grad():
+        crf.start_transitions.zero_()
+        crf.end_transitions.zero_()
+        crf.transitions.zero_()
+
+    # Case 1: O -> I-INVOICE_NUMBER strongly favored by emissions, must still be blocked
+    # Case 2: B-BILL_TO -> I-BUYER strongly favored by emissions, must still be blocked
+    # Case 3: START -> I-INVOICE_NUMBER strongly favored at t=0, must still be blocked
+    emissions = torch.full((3, 2, 7), -10.0)
+    emissions[0, 0, 0] = 5.0
+    emissions[0, 1, 6] = 10.0
+    emissions[0, 1, 5] = 1.0
+    emissions[1, 0, 1] = 5.0
+    emissions[1, 1, 4] = 10.0
+    emissions[1, 1, 2] = 1.0
+    emissions[2, 0, 6] = 10.0
+    emissions[2, 0, 5] = 1.0
+    emissions[2, 1, 0] = 5.0
+
+    decoded = crf.decode(emissions)
+    assert decoded[0] != [0, 6]
+    assert not id2label[decoded[0][1]].startswith("I-") or decoded[0][0] == 5
+    assert decoded[1] != [1, 4]
+    assert decoded[1] == [1, 2]
+    assert not id2label[decoded[2][0]].startswith("I-")
+
+
+@pytest.mark.unit
+def test_word_dropout_and_lexical_features() -> None:
+    feats = extract_lexical_features(
+        [["INV/30-14/832", "Mclean-Cochran", "$100.00"]],
+        max_len=4,
+        device=torch.device("cpu"),
+    )
+    assert feats.shape == (1, 4, 16)
+    # Padding position 3 must be all zeros
+    assert torch.all(feats[0, 3] == 0.0)
+
+    # 'INV/30-14/832': has_digit=1 (idx 6), has_slash=1 (idx 9), all_alpha=0 (idx 4)
+    assert feats[0, 0, 4].item() == 0.0
+    assert feats[0, 0, 6].item() == 1.0
+    assert feats[0, 0, 9].item() == 1.0
+
+    # 'Mclean-Cochran': is_title=1 (idx 1), has_digit=0 (idx 6), has_hyphen=1 (idx 8), has_slash=0 (idx 9)
+    assert feats[0, 1, 1].item() == 1.0
+    assert feats[0, 1, 6].item() == 0.0
+    assert feats[0, 1, 8].item() == 1.0
+    assert feats[0, 1, 9].item() == 0.0
+
+    # '$100.00': is_currency=1 (idx 13), has_dot_or_colon=1 (idx 12)
+    assert feats[0, 2, 12].item() == 1.0
+    assert feats[0, 2, 13].item() == 1.0
+
+    # Word dropout test: deterministic in eval(), replaces non-PAD with UNK in train()
+    torch.manual_seed(42)
+    emb = WordCharEmbedding(
+        vocab_size=10,
+        word_emb_dim=8,
+        use_char_cnn=False,
+        dropout=0.0,
+        word_dropout=0.99,
+        padding_idx=0,
+    )
+    word_ids = torch.tensor([[2, 3, 0]], dtype=torch.long)
+
+    emb.eval()
+    out_eval_1 = emb(word_ids)
+    out_eval_2 = emb(word_ids)
+    assert torch.allclose(out_eval_1, out_eval_2)
+    assert torch.allclose(out_eval_1[0, 0], emb.word_emb.weight[2])
+
+    emb.train()
+    out_train = emb(word_ids)
+    # Non-PAD words (prob 0.99) drop to UNK_ID (1); PAD (0) remains PAD embedding
+    assert torch.allclose(out_train[0, 2], emb.word_emb.weight[0])
+    assert torch.allclose(out_train[0, 0], emb.word_emb.weight[Vocabulary.UNK_ID])
+
+
+@pytest.mark.unit
+def test_bilstm_crf_v2_roundtrip_and_v1_backcompat(tmp_path: Path) -> None:
+    tokens_list = [["INVOICE", "INV/30-14/832", "Mclean-Cochran"]]
+    label_ids_list = [[0, 19, 13]]
+    vocab = Vocabulary.from_tokens(tokens_list, min_freq=1)
+    ds = InvoiceSequenceDataset(tokens_list, label_ids_list, vocab=vocab)
+    batch = collate_sequence_batch([ds[0]])
+
+    id2label = {
+        "0": "O",
+        "13": "B-SELLER_NAME",
+        "14": "I-SELLER_NAME",
+        "19": "B-INVOICE_NUMBER",
+        "20": "I-INVOICE_NUMBER",
+    }
+    full_id2label = {
+        str(i): id2label.get(str(i), f"B-ENT_{i}") for i in range(21)
+    }
+    full_label2id = {v: int(k) for k, v in full_id2label.items()}
+
+    model = BiLSTMCRF(
+        vocab_size=vocab.num_words,
+        char_vocab_size=vocab.num_chars,
+        num_labels=21,
+        word_emb_dim=16,
+        char_emb_dim=8,
+        char_num_filters=8,
+        char_kernel_sizes=(2, 3),
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.1,
+        word_dropout=0.2,
+        use_lexical_features=True,
+        lexical_proj_dim=16,
+        use_crf=True,
+        use_iob2_constraints=True,
+        id2label=full_id2label,
+    )
+    model.attach_artifacts(vocab=vocab, label2id=full_label2id, id2label=full_id2label)
+
+    loss = model.compute_loss(batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert model.embedding.lexical_proj is not None
+    assert model.embedding.lexical_proj[0].weight.grad is not None
+    assert model.embedding.lexical_proj[0].weight.grad.abs().sum().item() > 0
+
+    ckpt_path = model.save(tmp_path / "v2_bilstm")
+    loaded = BiLSTMCRF.load(ckpt_path, device="cpu")
+    assert loaded.use_lexical_features is True
+    assert loaded.use_iob2_constraints is True
+    assert loaded.crf is not None
+    assert torch.equal(loaded.crf.allowed_transitions, model.crf.allowed_transitions)
+    preds = loaded.predict(tokens_list)
+    assert len(preds) == 1 and len(preds[0]) == 3
+
+    # Verify backwards compatibility with existing v1 checkpoint if present
+    v1_path = resolve_path("artifacts/checkpoints/bilstm_crf_best_model.pt")
+    if v1_path.exists():
+        v1_loaded = BiLSTMCRF.load(v1_path, device="cpu")
+        v1_preds = v1_loaded.predict([["INVOICE", "TOTAL", "828.69", "EUR"]])
+        assert v1_preds == [["O", "B-TOTAL", "I-TOTAL", "I-TOTAL"]]
