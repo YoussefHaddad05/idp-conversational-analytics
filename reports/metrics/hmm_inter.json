@@ -1,0 +1,89 @@
+{
+  "model_name": "hmm",
+  "split_name": "test",
+  "split_mode": "inter",
+  "num_docs": 1400,
+  "micro_precision": 0.944313,
+  "micro_recall": 0.85,
+  "micro_f1": 0.894678,
+  "macro_f1": 0.775183,
+  "support_filtered_macro_f1": 0.861314,
+  "zero_support_entities": [
+    "SELLER_SITE"
+  ],
+  "exact_match_doc_accuracy": 0.428571,
+  "avg_latency_ms": 1.4359,
+  "p95_latency_ms": 1.7376,
+  "param_count": 3100,
+  "checkpoint_size_mb": 0.0124,
+  "per_entity": {
+    "SELLER_SITE": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "support": 0
+    },
+    "TOTAL": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 1200
+    },
+    "TOTAL_WORDS": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 1000
+    },
+    "INVOICE_DATE": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 1400
+    },
+    "DUE_DATE": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 800
+    },
+    "BUYER": {
+      "precision": 0.665557,
+      "recall": 0.666667,
+      "f1": 0.666112,
+      "support": 600
+    },
+    "SELLER_NAME": {
+      "precision": 0.5,
+      "recall": 0.2,
+      "f1": 0.285714,
+      "support": 1000
+    },
+    "BILL_TO": {
+      "precision": 1.0,
+      "recall": 0.666667,
+      "f1": 0.8,
+      "support": 600
+    },
+    "SHIP_TO": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 200
+    },
+    "INVOICE_NUMBER": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 1200
+    }
+  },
+  "metadata": {
+    "config": {
+      "min_count": 400,
+      "lowercase": true,
+      "transition_alpha": 1.0,
+      "emission_alpha": 0.01
+    }
+  }
+}
