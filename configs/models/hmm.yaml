@@ -4,7 +4,7 @@
 # Retuned for WildReceipt (~1,014 real receipts) so domain words stay in vocab.
 
 model:
-  min_count: 10
+  min_count: 2           # Tuned on val: about 0.56 micro-F1, against 0.54 with 10
   lowercase: true        # Merge "TOTAL" and "Total" (shape buckets still use the original case)
   transition_alpha: 1.0  # Lidstone smoothing for start and transition probabilities
   emission_alpha: 0.01   # Lidstone smoothing for emission probabilities

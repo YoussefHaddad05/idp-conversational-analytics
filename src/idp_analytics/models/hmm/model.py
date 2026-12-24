@@ -34,7 +34,7 @@ class HMMConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    min_count: int = Field(default=10, ge=1)
+    min_count: int = Field(default=2, ge=1)
     lowercase: bool = True
     transition_alpha: float = Field(default=1.0, gt=0)
     emission_alpha: float = Field(default=0.01, gt=0)
