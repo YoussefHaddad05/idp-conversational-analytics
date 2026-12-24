@@ -15,14 +15,14 @@ def run(script: str, *args: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train and evaluate BiGRU-CRF on inter/test.")
+    parser = argparse.ArgumentParser(description="Train and evaluate BiGRU-CRF on WildReceipt.")
     parser.add_argument("--smoke", action="store_true", help="Run one epoch on a small subset.")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     args = parser.parse_args()
 
     processed = ROOT / "data/processed"
     names = ["train.parquet", "val.parquet", "test.parquet"]
-    attached = Path("/kaggle/input/fatura2-processed")
+    attached = Path("/kaggle/input/wildreceipt-processed")
     if not all((processed / name).is_file() for name in names):
         if all((attached / name).is_file() for name in names):
             processed.mkdir(parents=True, exist_ok=True)
@@ -34,16 +34,30 @@ def main() -> None:
     output = ROOT / "smoke" if args.smoke else ROOT
     reports = output / "reports"
     extra = ["--smoke-test", "--max-epochs", "1"] if args.smoke else []
-    run("train", "--model", "bigru_crf", "--split", "inter", "--device", args.device,
-        "--output-dir", str(output / "checkpoints"), "--metrics-dir", str(reports / "metrics"),
-        *extra)
+    run(
+        "train",
+        "--model",
+        "bigru_crf",
+        "--split",
+        "official",
+        "--device",
+        args.device,
+        "--output-dir",
+        str(output / "checkpoints"),
+        "--metrics-dir",
+        str(reports / "metrics"),
+        *extra,
+    )
 
-    metrics = reports / "metrics/bigru_crf_inter.json"
+    metrics = reports / "metrics/bigru_crf_official.json"
     result = json.loads(metrics.read_text(encoding="utf-8"))
-    print("SMOKE TEST ONLY" if args.smoke else "Inter-template test results")
+    print("SMOKE TEST ONLY" if args.smoke else "WildReceipt official test results")
     print(json.dumps(result, indent=2))
-    if not args.smoke and result["num_docs"] != 1400:
-        raise ValueError("Expected 1,400 inter/test invoices. Check the processed split.")
+    if not args.smoke and result["num_docs"] != 472:
+        raise ValueError(
+            f"Expected 472 WildReceipt test receipts, got {result['num_docs']}. "
+            "Check the processed split."
+        )
     export = output / "artifacts/checkpoints"
     export.mkdir(parents=True, exist_ok=True)
     checkpoint = export / "bigru_crf_best_model.pt"

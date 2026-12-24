@@ -103,7 +103,7 @@ def test_shared_trainer_learns_saves_and_reloads(use_crf: bool, tmp_path: Path) 
     result = trainer.fit(loader, loader, loader, tmp_path / "ckpt", tmp_path / "metrics")
     assert result["test_metrics"]["model_name"] == "birnn_crf"
     assert result["test_metrics"]["micro_f1"] > 0.95
-    assert (tmp_path / "metrics" / "birnn_crf_inter.json").exists()
+    assert (tmp_path / "metrics" / "birnn_crf_official.json").exists()
 
     # Both checkpoint formats, the trainer's and the model's own, restore the same model
     tokens = dataset.tokens_list

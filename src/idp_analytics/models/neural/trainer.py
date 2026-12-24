@@ -176,7 +176,7 @@ class NeuralSequenceTrainer:
         model_name: str,
         model_config: Mapping[str, Any],
         *,
-        split_mode: str = "inter",
+        split_mode: str = "official",
         lr: float = 1e-3,
         weight_decay: float = 1e-4,
         crf_weight_decay: float = 0.0,

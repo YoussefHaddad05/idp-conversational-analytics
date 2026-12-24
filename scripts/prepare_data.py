@@ -1,15 +1,15 @@
-"""End-to-end Phase 1 data preparation CLI for mathieu1256/FATURA2-invoices.
+"""End-to-end data preparation CLI for WildReceipt (25-tag values-only IOB2).
 
 Pipeline:
-1. Download / load cached FATURA2-invoices dataset from Hugging Face.
-2. Run and save the ground-truth EDA audit report (unless --skip-audit).
-3. Recover canonical template IDs (T00..T49) and collision-free sample IDs.
-4. Normalize pixel bounding boxes to [0, 1000] integer coordinates.
-5. Filter structural placeholder tokens ("table", "logo") and empty tokens.
-6. Sort (tokens, bboxes, ner_tags) into deterministic reading order.
-7. Convert tags to strict BIO labels and freeze configs/labels.json.
-8. Generate splits_intra.json and splits_inter.json.
-9. Save lightweight Parquet files (without raw PIL images) to data/processed/.
+1. Download / verify official OpenMMLab WildReceipt archive in data/raw/wildreceipt/.
+2. Build frozen 25-label Option A values-only IOB2 schema in configs/labels.json.
+3. Generate stratified 80/20 train/val split + untouched official test split (seed=42)
+   saved to data/processed/splits_wildreceipt.json.
+4. Collapse 8-point polygon quads to [x0, y0, x1, y1], sort at the box level into
+   deterministic reading order, expand multi-word boxes with box-boundary B-/I- tags,
+   and assert zero invalid IOB2 transitions.
+5. Save lightweight Parquet splits to data/processed/{train,val,test,wildreceipt_all}.parquet.
+6. Run full EDA audit (reports/wildreceipt_eda_audit.json) + visual overlay PNGs.
 """
 
 from __future__ import annotations
@@ -22,27 +22,24 @@ from typing import Any
 import pandas as pd
 
 from idp_analytics.config import load_base_config, load_dataset_config, resolve_path
-from idp_analytics.data.audit import run_fatura2_audit
+from idp_analytics.data.audit import generate_audit_overlays, run_wildreceipt_audit
 from idp_analytics.data.bio_converter import (
     build_label_vocab,
-    convert_tags_to_bio,
-    filter_placeholder_tokens,
+    expand_boxes_to_word_bio,
     save_labels_json,
+    validate_bio_sequence,
 )
-from idp_analytics.data.download import load_fatura2_dataset
+from idp_analytics.data.download import load_wildreceipt_dataset
 from idp_analytics.data.reading_order import sort_reading_order
-from idp_analytics.data.splitter import (
-    assign_template_ids,
-    build_inter_splits,
-    build_intra_splits,
-    save_splits_json,
-)
+from idp_analytics.data.splitter import build_wildreceipt_splits, save_splits_json
 
 logger = logging.getLogger(__name__)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Prepare FATURA2-invoices for 5-model benchmarking.")
+    parser = argparse.ArgumentParser(
+        description="Prepare official WildReceipt dataset for 5-model sequence benchmarking."
+    )
     parser.add_argument(
         "--dataset-config",
         default="configs/dataset.yaml",
@@ -56,7 +53,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip-audit",
         action="store_true",
-        help="Skip rewriting reports/fatura2_eda_audit.json.",
+        help="Skip writing reports/wildreceipt_eda_audit.json and overlay PNGs.",
     )
     return parser.parse_args()
 
@@ -78,155 +75,107 @@ def main() -> None:
         format=base_cfg.logging.format,
     )
 
-    ds = load_fatura2_dataset(ds_cfg)
-
-    if not args.skip_audit:
-        logger.info("Running ground-truth EDA audit...")
-        run_fatura2_audit(ds=ds, dataset_config=ds_cfg)
-
-    # 1. Build frozen BIO label vocabulary
     prep = ds_cfg.preprocessing
     vocab = build_label_vocab(
         raw_tag_to_entity=prep.raw_tag_to_entity,
-        placeholder_tag_ids=prep.placeholder_tag_ids,
+        placeholder_tag_ids=prep.drop_tag_ids,
         o_tag=prep.o_tag,
     )
     labels_path = save_labels_json(vocab, ds_cfg.outputs.labels_path)
     label2id: dict[str, int] = vocab["label2id"]
     logger.info("Froze %d BIO labels to %s", vocab["num_labels"], labels_path)
 
-    # 2. Collect raw records across HF train + test, reading actual image (width, height) dynamically
-    raw_records: list[dict[str, Any]] = []
-    for hf_split in (ds_cfg.dataset.hf_train_split, ds_cfg.dataset.hf_test_split):
-        split_ds = ds[hf_split]
-        for hf_index, row in enumerate(split_ds):
-            img = row.get("image")
-            if img is not None and hasattr(img, "size"):
-                img_w, img_h = int(img.size[0]), int(img.size[1])
-            else:
-                img_w, img_h = prep.default_image_width, prep.default_image_height
-            raw_records.append(
-                {
-                    "sample_id": f"{hf_split}_{row['id']}",
-                    "hf_split": hf_split,
-                    "hf_index": hf_index,
-                    "hf_id": str(row["id"]),
-                    "tokens": row["tokens"],
-                    "bboxes": row["bboxes"],
-                    "ner_tags": row["ner_tags"],
-                    "image_width": img_w,
-                    "image_height": img_h,
-                }
-            )
+    raw_dataset = load_wildreceipt_dataset(ds_cfg)
+    raw_records: list[dict[str, Any]] = raw_dataset["train"] + raw_dataset["test"]
 
-    # 3. Assign canonical template IDs (T00..T49) across all 10,000 samples
-    template_ids = assign_template_ids(raw_records)
-    for rec, tpl_id in zip(raw_records, template_ids, strict=True):
-        rec["template_id"] = tpl_id
-
-    # 4. Generate & persist canonical intra and inter splits
-    intra_splits = build_intra_splits(
+    splits_data = build_wildreceipt_splits(
         raw_records,
-        train_size=ds_cfg.splits.train_size,
-        val_size=ds_cfg.splits.val_size,
-        test_size=ds_cfg.splits.test_size,
+        val_ratio=ds_cfg.splits.val_ratio,
         seed=ds_cfg.splits.seed,
+        stratify_entities=ds_cfg.splits.stratify_entities,
+        raw_tag_to_entity=prep.raw_tag_to_entity,
     )
-    inter_splits = build_inter_splits(
-        raw_records,
-        val_templates_count=ds_cfg.splits.inter_val_templates,
-        test_templates_count=ds_cfg.splits.inter_test_templates,
-        seed=ds_cfg.splits.seed,
-        preserve_hf_test=True,
-    )
-    intra_path = save_splits_json(intra_splits, ds_cfg.splits.intra_path)
-    inter_path = save_splits_json(inter_splits, ds_cfg.splits.inter_path)
-    logger.info(
-        "Saved splits -> intra: %s (%s) | inter: %s (%s)",
-        intra_path,
-        intra_splits["counts"],
-        inter_path,
-        inter_splits["counts"],
-    )
+    splits_path = save_splits_json(splits_data, ds_cfg.splits.splits_path)
+    logger.info("Saved WildReceipt splits to %s (%s)", splits_path, splits_data["counts"])
 
-    # 5. Process every document: placeholder filtering -> bbox norm & reading sort -> BIO tags
     processed_rows: list[dict[str, Any]] = []
     for rec in raw_records:
-        tokens = rec["tokens"]
-        bboxes = rec["bboxes"]
-        ner_tags = rec["ner_tags"]
-
-        if prep.filter_placeholders:
-            tokens, bboxes, ner_tags = filter_placeholder_tokens(
-                tokens=tokens,
-                bboxes=bboxes,
-                ner_tags=ner_tags,
-                placeholder_tokens=prep.placeholder_tokens,
-                placeholder_tag_ids=prep.placeholder_tag_ids,
-            )
-
-        sorted_doc = sort_reading_order(
-            tokens=tokens,
-            bboxes=bboxes,
-            ner_tags=ner_tags,
+        # Sort at the box level FIRST (using coordinates only), then expand words per box.
+        sorted_boxes = sort_reading_order(
+            tokens=rec["box_texts"],
+            bboxes=rec["box_bboxes"],
+            ner_tags=rec["box_labels"],
             line_y_tolerance=prep.reading_order.line_y_tolerance,
             bbox_scale=prep.bbox_scale,
-            image_size=(rec["image_width"], rec["image_height"]),
+            image_size=(rec["width"], rec["height"]),
             already_normalized=(prep.raw_bbox_space != "pixel"),
         )
-        assert sorted_doc.ner_tags is not None
-        bio_tags = convert_tags_to_bio(
-            ner_tags=sorted_doc.ner_tags,
+        assert sorted_boxes.ner_tags is not None
+        tokens, bboxes, bio_tags = expand_boxes_to_word_bio(
+            box_texts=sorted_boxes.tokens,
+            box_bboxes=sorted_boxes.bboxes,
+            box_labels=sorted_boxes.ner_tags,
             raw_tag_to_entity=prep.raw_tag_to_entity,
             o_tag=prep.o_tag,
         )
+        invalid = validate_bio_sequence(bio_tags, o_tag=prep.o_tag)
+        if invalid:
+            raise ValueError(
+                f"Invalid IOB2 sequence in {rec['sample_id']} at indices {invalid}"
+            )
         label_ids = [label2id[tag] for tag in bio_tags]
 
         processed_rows.append(
             {
                 "sample_id": rec["sample_id"],
-                "hf_split": rec["hf_split"],
-                "hf_index": rec["hf_index"],
-                "hf_id": rec["hf_id"],
-                "template_id": rec["template_id"],
-                "image_width": rec["image_width"],
-                "image_height": rec["image_height"],
-                "tokens": sorted_doc.tokens,
-                "bboxes": sorted_doc.bboxes,
+                "image_path": rec["image_path"],
+                "width": rec["width"],
+                "height": rec["height"],
+                "tokens": tokens,
+                "bboxes": bboxes,
                 "bio_tags": bio_tags,
                 "label_ids": label_ids,
-                "num_tokens": len(sorted_doc.tokens),
+                "num_tokens": len(tokens),
             }
         )
 
     df_all = pd.DataFrame(processed_rows)
-    all_path = _save_parquet(df_all, ds_cfg.outputs.processed_all)
-    logger.info("Saved %d processed records to %s", len(df_all), all_path)
+    _save_parquet(df_all, ds_cfg.outputs.processed_all)
 
-    # Save canonical inter-template train/val/test parquet views for fast model loading
-    inter_sets = {
-        "train": set(inter_splits["train"]),
-        "val": set(inter_splits["val"]),
-        "test": set(inter_splits["test"]),
-    }
-    _save_parquet(
-        df_all[df_all["sample_id"].isin(inter_sets["train"])].reset_index(drop=True),
-        ds_cfg.outputs.processed_train,
-    )
-    _save_parquet(
-        df_all[df_all["sample_id"].isin(inter_sets["val"])].reset_index(drop=True),
-        ds_cfg.outputs.processed_val,
-    )
-    _save_parquet(
-        df_all[df_all["sample_id"].isin(inter_sets["test"])].reset_index(drop=True),
-        ds_cfg.outputs.processed_test,
-    )
+    train_ids = set(splits_data["train"])
+    val_ids = set(splits_data["val"])
+    test_ids = set(splits_data["test"])
+
+    df_train = df_all[df_all["sample_id"].isin(train_ids)].reset_index(drop=True)
+    df_val = df_all[df_all["sample_id"].isin(val_ids)].reset_index(drop=True)
+    df_test = df_all[df_all["sample_id"].isin(test_ids)].reset_index(drop=True)
+
+    _save_parquet(df_train, ds_cfg.outputs.processed_train)
+    _save_parquet(df_val, ds_cfg.outputs.processed_val)
+    _save_parquet(df_test, ds_cfg.outputs.processed_test)
     logger.info(
-        "Saved split Parquet files: train=%d, val=%d, test=%d",
-        len(inter_sets["train"]),
-        len(inter_sets["val"]),
-        len(inter_sets["test"]),
+        "Saved processed Parquets: train=%d, val=%d, test=%d",
+        len(df_train),
+        len(df_val),
+        len(df_test),
     )
+
+    if not args.skip_audit:
+        run_wildreceipt_audit(
+            df_train=df_train,
+            df_val=df_val,
+            df_test=df_test,
+            labels_cfg=vocab,
+            splits_data=splits_data,
+            dataset_config=ds_cfg,
+        )
+        generate_audit_overlays(
+            df_train=df_train,
+            df_val=df_val,
+            df_test=df_test,
+            raw_dir=ds_cfg.dataset.raw_dir,
+            entity_types=vocab["entity_types"],
+        )
 
 
 if __name__ == "__main__":

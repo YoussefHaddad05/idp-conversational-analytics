@@ -1,10 +1,9 @@
-"""PyTorch datasets, vocabularies, and split loaders for all 6 benchmark models.
+"""PyTorch datasets, vocabularies, and split loaders for all benchmark models.
 
-Provides a unified, zero-leakage handoff layer from Phase 1 processed Parquets
-to:
+Provides a unified, zero-leakage handoff layer from processed Parquets to:
 - HMM & BERT (`load_text_split`)
 - BiRNN, BiLSTM-CRF, BiGRU-CRF (`Vocabulary`, `InvoiceSequenceDataset`, `collate_sequence_batch`)
-- LayoutLMv3 (`LayoutLMv3RawDataset` joining tokens/bboxes/labels with HF PIL images)
+- LayoutLMv3 (`LayoutLMv3RawDataset` joining tokens/bboxes/labels with receipt PIL images)
 - Class-imbalance mitigation (`compute_class_weights` strictly from train)
 """
 
@@ -18,14 +17,16 @@ from typing import Any, Literal
 
 import pandas as pd
 import torch
+from PIL import Image
 from torch.utils.data import Dataset
 
 from idp_analytics.config import DatasetConfig, load_dataset_config, resolve_path
-from idp_analytics.data.download import load_fatura2_dataset
+from idp_analytics.data.bio_converter import load_labels_json
+from idp_analytics.data.download import download_wildreceipt
 from idp_analytics.data.splitter import load_splits_json
 
 SplitName = Literal["train", "val", "test"]
-SplitMode = Literal["inter", "intra"]
+SplitMode = Literal["official"]
 
 
 class Vocabulary:
@@ -183,30 +184,28 @@ class Vocabulary:
 
 def _load_split_dataframe(
     split_name: SplitName,
-    split_mode: SplitMode = "inter",
+    split_mode: SplitMode = "official",
     dataset_config: DatasetConfig | None = None,
 ) -> pd.DataFrame:
     if split_name not in {"train", "val", "test"}:
         raise ValueError(f"split_name must be 'train', 'val', or 'test', got {split_name!r}")
-    if split_mode not in {"inter", "intra"}:
-        raise ValueError(f"split_mode must be 'inter' or 'intra', got {split_mode!r}")
+    if split_mode != "official":
+        raise ValueError(f"split_mode must be 'official', got {split_mode!r}")
 
     cfg = dataset_config or load_dataset_config()
 
-    if split_mode == "inter":
-        split_map = {
-            "train": cfg.outputs.processed_train,
-            "val": cfg.outputs.processed_val,
-            "test": cfg.outputs.processed_test,
-        }
-        candidate = resolve_path(split_map[split_name])
-        if candidate.exists():
-            return pd.read_parquet(candidate)
+    split_map = {
+        "train": cfg.outputs.processed_train,
+        "val": cfg.outputs.processed_val,
+        "test": cfg.outputs.processed_test,
+    }
+    candidate = resolve_path(split_map[split_name])
+    if candidate.exists():
+        return pd.read_parquet(candidate)
 
     all_path = resolve_path(cfg.outputs.processed_all)
     df_all = pd.read_parquet(all_path)
-    splits_path = cfg.splits.inter_path if split_mode == "inter" else cfg.splits.intra_path
-    splits_data = load_splits_json(splits_path)
+    splits_data = load_splits_json(cfg.splits.splits_path)
     target_ids: list[str] = [str(sid) for sid in splits_data[split_name]]
 
     df_indexed = df_all.set_index("sample_id", drop=False)
@@ -215,7 +214,7 @@ def _load_split_dataframe(
 
 def load_text_split(
     split_name: SplitName,
-    split_mode: SplitMode = "inter",
+    split_mode: SplitMode = "official",
     dataset_config: DatasetConfig | None = None,
 ) -> tuple[
     list[str],
@@ -280,7 +279,7 @@ class InvoiceSequenceDataset(Dataset[dict[str, Any]]):
         cls,
         split_name: SplitName,
         vocab: Vocabulary,
-        split_mode: SplitMode = "inter",
+        split_mode: SplitMode = "official",
         dataset_config: DatasetConfig | None = None,
         max_seq_len: int | None = None,
         max_word_len: int = 32,
@@ -379,15 +378,14 @@ def collate_sequence_batch(
 
 
 class LayoutLMv3RawDataset(Dataset[dict[str, Any]]):
-    """Dataset joining processed Parquet tokens/bboxes/labels with HF PIL Images."""
+    """Dataset joining processed Parquet tokens/bboxes/labels with local WildReceipt PIL Images."""
 
     def __init__(
         self,
         split_name: SplitName = "train",
-        split_mode: SplitMode = "inter",
+        split_mode: SplitMode = "official",
         dataset_config: DatasetConfig | None = None,
-        hf_dataset: Any | None = None,
-        verify_id: bool = True,
+        raw_dir: str | Path | None = None,
     ) -> None:
         self.cfg = dataset_config or load_dataset_config()
         self.df = _load_split_dataframe(
@@ -395,36 +393,30 @@ class LayoutLMv3RawDataset(Dataset[dict[str, Any]]):
             split_mode=split_mode,
             dataset_config=self.cfg,
         )
-        self.hf_dataset = hf_dataset if hf_dataset is not None else load_fatura2_dataset(self.cfg)
-        self.verify_id = verify_id
+        self.raw_dir = (
+            resolve_path(raw_dir)
+            if raw_dir is not None
+            else download_wildreceipt(dataset_config=self.cfg)
+        )
 
     def __len__(self) -> int:
         return len(self.df)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         row = self.df.iloc[idx]
-        hf_split = str(row["hf_split"])
-        row_idx_col = "hf_row_idx" if "hf_row_idx" in row.index else "hf_index"
-        hf_row_idx = int(row[row_idx_col])
-        expected_hf_id = str(row["hf_id"])
+        rel_img_path = str(row["image_path"])
+        abs_img_path = self.raw_dir / rel_img_path
+        if not abs_img_path.is_file():
+            raise FileNotFoundError(f"Missing WildReceipt image at {abs_img_path}")
 
-        hf_record = self.hf_dataset[hf_split][hf_row_idx]
-        actual_hf_id = str(hf_record["id"])
-        if self.verify_id and actual_hf_id != expected_hf_id:
-            raise ValueError(
-                f"HF record ID mismatch at ({hf_split}, {hf_row_idx}): "
-                f"expected {expected_hf_id!r}, got {actual_hf_id!r}"
-            )
-
-        image = hf_record["image"]
-        if hasattr(image, "convert"):
-            image = image.convert("RGB")
+        with Image.open(abs_img_path) as im:
+            image = im.convert("RGB")
 
         return {
             "sample_id": str(row["sample_id"]),
-            "hf_split": hf_split,
-            "hf_row_idx": hf_row_idx,
-            "hf_id": expected_hf_id,
+            "image_path": rel_img_path,
+            "width": int(row["width"]),
+            "height": int(row["height"]),
             "image": image,
             "tokens": [str(t) for t in row["tokens"]],
             "bboxes": [[int(c) for c in box] for box in row["bboxes"]],
@@ -435,7 +427,7 @@ class LayoutLMv3RawDataset(Dataset[dict[str, Any]]):
 
 def compute_class_weights(
     train_parquet_path: str | Path = "data/processed/train.parquet",
-    num_labels: int = 21,
+    num_labels: int | None = None,
     max_weight: float = 10.0,
 ) -> torch.Tensor:
     """Compute capped inverse-frequency class weights strictly from the training split.
@@ -443,6 +435,8 @@ def compute_class_weights(
     Labels with zero training support receive a safe neutral weight of `1.0` to
     avoid division by zero (`inf`/`nan`).
     """
+    if num_labels is None:
+        num_labels = int(load_labels_json()["num_labels"])
     if num_labels < 1:
         raise ValueError(f"num_labels must be >= 1, got {num_labels}")
     if max_weight <= 0:

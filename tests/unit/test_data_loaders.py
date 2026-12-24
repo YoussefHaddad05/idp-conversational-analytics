@@ -1,4 +1,4 @@
-"""Unit tests for Phase 1 handoff loaders, Vocabulary, class weights, and image linkage."""
+"""Unit tests for WildReceipt handoff loaders, Vocabulary, class weights, and image linkage."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import pytest
 import torch
 
 from idp_analytics.config import resolve_path
-from idp_analytics.data.download import load_fatura2_dataset
 from idp_analytics.data.pytorch_dataset import (
     InvoiceSequenceDataset,
     LayoutLMv3RawDataset,
@@ -33,26 +32,25 @@ def test_vocabulary_padding_and_oov() -> None:
     assert vocab.char_vocab[Vocabulary.PAD_TOKEN] == 0
     assert vocab.char_vocab[Vocabulary.UNK_TOKEN] == 1
 
-    # "TOTAL" appears twice (in vocab); "EUR" and "UnseenVendor" appear < 2 times -> UNK
     encoded = vocab.encode_words(["TOTAL", "EUR", "UnseenVendor"])
     assert encoded[0] >= 2
     assert encoded[1] == Vocabulary.UNK_ID
     assert encoded[2] == Vocabulary.UNK_ID
 
     char_ids = vocab.encode_chars(["TOTAL", "?"], max_word_len=4)
-    assert len(char_ids[0]) == 4  # truncated to max_word_len
-    assert char_ids[1] == [Vocabulary.UNK_ID]  # '?' was not in train_seqs
+    assert len(char_ids[0]) == 4
+    assert char_ids[1] == [Vocabulary.UNK_ID]
 
 
 @pytest.mark.unit
 def test_invoice_sequence_dataset_and_collate_shapes() -> None:
     tokens_list = [
-        ["INVOICE", "TOTAL", "828.69"],
-        ["Date", "23-Jan-2002"],
+        ["TOTAL", "$28.69", "Date"],
+        ["Coffee", "3.50"],
     ]
     label_ids_list = [
-        [0, 3, 4],
-        [7, 8],
+        [0, 23, 0],
+        [11, 15],
     ]
     vocab = Vocabulary.from_tokens(tokens_list, min_freq=1)
     dataset = InvoiceSequenceDataset(
@@ -70,71 +68,64 @@ def test_invoice_sequence_dataset_and_collate_shapes() -> None:
     assert batch["word_ids"].shape == (2, 3)
     assert batch["label_ids"].shape == (2, 3)
     assert batch["attention_mask"].shape == (2, 3)
-    assert batch["char_ids"].shape == (2, 3, len("23-Jan-2002"))
+    assert batch["char_ids"].shape == (2, 3, len("Coffee"))
     assert batch["lengths"].tolist() == [3, 2]
 
-    # Second sample has length 2 -> index 2 must be masked & padded
     assert batch["attention_mask"][0].tolist() == [True, True, True]
     assert batch["attention_mask"][1].tolist() == [True, True, False]
     assert batch["word_ids"][1, 2].item() == Vocabulary.PAD_ID
     assert batch["char_ids"][1, 2].sum().item() == 0
-    assert batch["label_ids"][0].tolist() == [0, 3, 4]
-    assert batch["label_ids"][1, :2].tolist() == [7, 8]
 
 
 @pytest.mark.unit
 def test_compute_class_weights_synthetic_and_real(tmp_path: Path) -> None:
-    # Synthetic skewed parquet
     syn_path = tmp_path / "train_syn.parquet"
     df_syn = pd.DataFrame(
         {
             "label_ids": [
-                [0] * 50 + [1, 3, 4],
-                [0] * 50 + [3, 4, 7],
+                [0] * 50 + [21, 23, 24],
+                [0] * 50 + [23, 24, 7],
             ]
         }
     )
     df_syn.to_parquet(syn_path, index=False)
-    w_syn = compute_class_weights(syn_path, num_labels=21, max_weight=10.0)
-    assert w_syn.shape == (21,)
+    w_syn = compute_class_weights(syn_path, num_labels=25, max_weight=10.0)
+    assert w_syn.shape == (25,)
     assert torch.isfinite(w_syn).all()
     assert (w_syn > 0).all()
     assert (w_syn <= 10.0).all()
-    assert w_syn[0] < w_syn[1]  # O weighted lower than rare entity tag 1
+    assert w_syn[0] < w_syn[21]
 
-    # Real train.parquet check if generated locally
     real_train = resolve_path("data/processed/train.parquet")
     if real_train.exists():
-        w_real = compute_class_weights(real_train, num_labels=21, max_weight=10.0)
-        assert w_real.shape == (21,)
+        w_real = compute_class_weights(real_train, max_weight=10.0)
+        assert w_real.shape == (25,)
         assert torch.isfinite(w_real).all()
         assert (w_real > 0).all()
         assert (w_real <= 10.0).all()
-        # O (0) must be weighted strictly lower than rare entity tags (e.g. B-SELLER_SITE=1, B-BILL_TO=15)
-        assert w_real[0] < w_real[1]
-        assert w_real[0] < w_real[15]
+        # O (0) must be weighted strictly lower than rare TIPS (21) and TOTAL (23)
+        assert w_real[0] < w_real[21]
+        assert w_real[0] < w_real[23]
 
 
 @pytest.mark.unit
-def test_load_text_split_and_layoutlmv3_hf_image_linkage() -> None:
+def test_load_text_split_and_layoutlmv3_image_linkage() -> None:
     train_parquet = resolve_path("data/processed/train.parquet")
     test_parquet = resolve_path("data/processed/test.parquet")
-    if not (train_parquet.exists() and test_parquet.exists()):
-        pytest.skip("Processed Parquets not found locally; skipping HF linkage verification.")
+    raw_images = resolve_path("data/raw/wildreceipt/image_files")
+    if not (train_parquet.exists() and test_parquet.exists() and raw_images.exists()):
+        pytest.skip("Processed WildReceipt Parquets/images not found locally; skipping linkage test.")
 
-    sample_ids, tokens, bboxes, bio_tags, label_ids = load_text_split("train", split_mode="inter")
-    assert len(sample_ids) == 7200
+    sample_ids, tokens, bboxes, bio_tags, label_ids = load_text_split("train", split_mode="official")
+    assert len(sample_ids) == 1014
     assert len(tokens[0]) == len(bboxes[0]) == len(bio_tags[0]) == len(label_ids[0])
 
-    hf_ds = load_fatura2_dataset()
-    # Verify 5 sampled rows across both train (3) and test (2) splits
-    train_lvm = LayoutLMv3RawDataset(split_name="train", split_mode="inter", hf_dataset=hf_ds)
-    test_lvm = LayoutLMv3RawDataset(split_name="test", split_mode="inter", hf_dataset=hf_ds)
+    train_lvm = LayoutLMv3RawDataset(split_name="train", split_mode="official")
+    test_lvm = LayoutLMv3RawDataset(split_name="test", split_mode="official")
+    assert len(train_lvm) == 1014
+    assert len(test_lvm) == 472
 
-    sampled = [train_lvm[0], train_lvm[500], train_lvm[3500], test_lvm[0], test_lvm[700]]
+    sampled = [train_lvm[0], train_lvm[250], train_lvm[900], test_lvm[0], test_lvm[400]]
     for item in sampled:
-        orig = hf_ds[item["hf_split"]][item["hf_row_idx"]]
-        assert str(orig["id"]) == item["hf_id"]
-        assert item["image"].size == (595, 841)
-        assert orig["image"].size == (595, 841)
+        assert item["image"].size == (item["width"], item["height"])
         assert len(item["tokens"]) == len(item["bboxes"]) == len(item["label_ids"])

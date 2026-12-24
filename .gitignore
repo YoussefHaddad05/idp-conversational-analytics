@@ -29,6 +29,7 @@ data/raw/*
 !data/raw/.gitkeep
 data/processed/*
 !data/processed/.gitkeep
+!data/processed/splits_wildreceipt.json
 huggingface_cache/
 
 # Model checkpoints & weights

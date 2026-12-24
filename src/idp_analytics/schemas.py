@@ -18,13 +18,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 
 class DocumentTokens(BaseModel):
-    """Unified word-level token and 2D layout representation from FATURA2 or live ingestion."""
+    """Unified word-level token and 2D layout representation from WildReceipt or live ingestion."""
 
     model_config = ConfigDict(extra="forbid")
 
     doc_id: UUID = Field(default_factory=uuid4, description="Unique document identifier.")
     filename: str | None = Field(default=None, description="Original filename if uploaded.")
-    source: Literal["fatura2", "upload"] = Field(
+    source: Literal["wildreceipt", "upload"] = Field(
         default="upload",
         description="Origin of the document tokens.",
     )
@@ -101,22 +101,25 @@ class ExtractedInvoice(BaseModel):
 
     doc_id: UUID = Field(default_factory=uuid4)
     filename: str
-    doc_type: Literal["invoice", "receipt", "report"] = "invoice"
-    source: Literal["fatura2", "upload"] = "upload"
+    doc_type: Literal["invoice", "receipt", "report"] = "receipt"
+    source: Literal["wildreceipt", "upload"] = "upload"
     upload_timestamp: datetime = Field(default_factory=datetime.utcnow)
 
     invoice_number: str | None = None
     seller_name: str | None = None
     seller_address: str | None = None
+    seller_phone: str | None = None
     seller_email: str | None = None
     buyer_name: str | None = None
     buyer_address: str | None = None
 
     invoice_date: date | None = None
     due_date: date | None = None
+    receipt_time: str | None = Field(default=None, max_length=32)
 
     subtotal: Decimal | None = None
     tax_amount: Decimal | None = None
+    tip_amount: Decimal | None = None
     discount_amount: Decimal | None = None
     total_amount: Decimal | None = None
     currency: str | None = Field(default=None, max_length=10)

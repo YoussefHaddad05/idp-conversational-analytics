@@ -1,4 +1,0 @@
-model_name,split_name,split_mode,num_docs,micro_precision,micro_recall,micro_f1,macro_f1,support_filtered_macro_f1,exact_match_doc_accuracy,avg_latency_ms,p95_latency_ms,param_count,checkpoint_size_mb,zero_support_entities
-birnn_crf,test,inter,1400,0.998248,0.996875,0.997561,0.898289,0.998099,0.990714,24.7563,30.0402,2320536,9.1102,SELLER_SITE
-bilstm_crf,test,inter,1400,0.983375,0.983375,0.983375,0.8867,0.985222,0.905,25.8837,31.6625,4538520,17.5711,SELLER_SITE
-hmm,test,inter,1400,0.944313,0.85,0.894678,0.775183,0.861314,0.428571,1.4359,1.7376,3100,0.0124,SELLER_SITE

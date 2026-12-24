@@ -18,7 +18,7 @@ from idp_analytics.data.bio_converter import load_labels_json
 _AGGREGATE_KEYS = {"micro avg", "macro avg", "weighted avg", "samples avg"}
 
 
-def _get_fatura2_entity_types() -> list[str] | None:
+def _get_entity_types() -> list[str] | None:
     try:
         labels_path = resolve_path("configs/labels.json")
         if labels_path.exists():
@@ -37,7 +37,7 @@ def evaluate_bio_predictions(
     *,
     model_name: str,
     split_name: str,
-    split_mode: str = "inter",
+    split_mode: str = "official",
     latencies_ms: Sequence[float] | None = None,
     param_count: int | None = None,
     checkpoint_size_mb: float | None = None,
@@ -107,9 +107,9 @@ def evaluate_bio_predictions(
     if entity_types is not None:
         all_entities = list(dict.fromkeys([*entity_types, *discovered]))
     else:
-        fatura_entities = _get_fatura2_entity_types()
-        if fatura_entities and discovered and set(discovered).issubset(set(fatura_entities)):
-            all_entities = fatura_entities
+        configured_entities = _get_entity_types()
+        if configured_entities and discovered and set(discovered).issubset(set(configured_entities)):
+            all_entities = configured_entities
         else:
             all_entities = discovered
 

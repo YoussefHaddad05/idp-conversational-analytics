@@ -9,9 +9,9 @@ model:
   char_num_filters: 64
   char_kernel_sizes: [2, 3, 4, 5]
   use_char_cnn: true
-  hidden_dim: 256
+  hidden_dim: 128
   num_layers: 2
-  dropout: 0.35
+  dropout: 0.40
   word_dropout: 0.25
   use_lexical_features: true
   lexical_proj_dim: 32
@@ -23,13 +23,13 @@ model:
   aux_ce_label_smoothing: 0.05
 
 training:
-  split_mode: inter
-  batch_size: 32
+  split_mode: official
+  batch_size: 16
   lr: 0.001
-  weight_decay: 0.0001
+  weight_decay: 0.001
   crf_weight_decay: 0.05
   max_grad_norm: 5.0
-  max_epochs: 25
+  max_epochs: 40
   min_epochs: 8
   patience: 7
   scheduler_type: cosine
@@ -42,7 +42,7 @@ training:
   use_balanced_class_weights: true
   min_class_weight: 0.5
   max_class_weight: 4.0
-  span_shuffle_prob: 0.35
+  span_shuffle_prob: 0.0
   balance_rare_entities: true
   rare_entity_max_weight: 4.0
   use_amp: true

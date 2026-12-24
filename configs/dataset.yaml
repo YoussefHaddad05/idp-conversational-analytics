@@ -1,60 +1,72 @@
 # =============================================================================
-# Dataset & Preprocessing Contract — FATURA2-invoices (Verified via EDA Audit)
+# Dataset & Preprocessing Contract — WildReceipt (Official OpenMMLab Archive)
 # =============================================================================
 
 dataset:
-  hf_repo: mathieu1256/FATURA2-invoices
-  hf_train_split: train
-  hf_test_split: test
-  total_samples: 10000
-  num_templates: 50
+  name: wildreceipt
+  archive_url: https://download.openmmlab.com/mmocr/data/wildreceipt.tar
+  raw_dir: data/raw/wildreceipt
+  train_file: train.txt
+  test_file: test.txt
+  class_list_file: class_list.txt
 
 splits:
-  intra_path: data/splits/splits_intra.json
-  inter_path: data/splits/splits_inter.json
-  train_size: 7200
-  val_size: 1400
-  test_size: 1400
-  inter_val_templates: 7
-  inter_test_templates: 7
+  splits_path: data/processed/splits_wildreceipt.json
+  split_mode: official
+  val_ratio: 0.2
   seed: 42
+  stratify_entities:
+    - TIPS
+    - PROD_QUANTITY
+    - TEL
+    - SUBTOTAL
 
 preprocessing:
-  placeholder_tokens:
-    - table
-    - logo
-  placeholder_tag_ids:
-    - 10
-    - 11
+  drop_tokens:
+    - ""
+    - "*"
+  drop_tag_ids:
+    - 0  # Ignore
   filter_placeholders: true
   raw_bbox_space: pixel
-  default_image_width: 595
-  default_image_height: 841
   bbox_scale: 1000  # Normalize [x0, y0, x1, y1] coordinates to [0, 1000]
   reading_order:
     line_y_tolerance: 12  # Y-center tolerance (in normalized [0, 1000] units)
   bio_format: true
   o_tag: "O"
-  o_tag_id: 13
+  o_tag_id: 25
   raw_tag_to_entity:
-    0: SELLER_SITE
-    1: TOTAL
-    2: TOTAL_WORDS
-    3: INVOICE_DATE
-    4: DUE_DATE
-    5: BUYER
-    6: SELLER_NAME
-    8: BILL_TO
-    9: SHIP_TO
-    10: TABLE
-    11: LOGO
-    12: INVOICE_NUMBER
-    13: O
+    0: O
+    1: STORE_NAME
+    2: O
+    3: STORE_ADDR
+    4: O
+    5: TEL
+    6: O
+    7: DATE
+    8: O
+    9: TIME
+    10: O
+    11: PROD_ITEM
+    12: O
+    13: PROD_QUANTITY
+    14: O
+    15: PROD_PRICE
+    16: O
+    17: SUBTOTAL
+    18: O
+    19: TAX
+    20: O
+    21: TIPS
+    22: O
+    23: TOTAL
+    24: O
+    25: O
 
 outputs:
-  processed_all: data/processed/fatura2_all.parquet
+  processed_all: data/processed/wildreceipt_all.parquet
   processed_train: data/processed/train.parquet
   processed_val: data/processed/val.parquet
   processed_test: data/processed/test.parquet
   labels_path: configs/labels.json
-  audit_path: reports/fatura2_eda_audit.json
+  audit_path: reports/wildreceipt_eda_audit.json

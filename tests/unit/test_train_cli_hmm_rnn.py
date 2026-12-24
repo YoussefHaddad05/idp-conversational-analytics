@@ -24,7 +24,7 @@ def test_train_cli_smoke(model: str, tmp_path: Path) -> None:
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False, cwd=resolve_path("."))
     assert proc.returncode == 0, proc.stderr
 
-    metrics = json.loads((metrics_dir / f"{model}_inter.json").read_text(encoding="utf-8"))
+    metrics = json.loads((metrics_dir / f"{model}_official.json").read_text(encoding="utf-8"))
     assert metrics["model_name"] == model
     assert metrics["num_docs"] == 32
     assert metrics["param_count"] > 0

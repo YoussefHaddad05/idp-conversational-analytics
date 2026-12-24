@@ -25,63 +25,59 @@ Build an end-to-end system that converts unstructured documents (scanned invoice
 
 ## 2. Primary Dataset & Data Hygiene Contract
 
-**Primary Training/Benchmark Dataset:** Hugging Face `mathieu1256/FATURA2-invoices` (10,000 multi-layout invoices, 50 templates, 24 classes; HF splits: `train` = 8,600, `test` = 1,400; columns: `image`, `tokens`, `bboxes`, `ner_tags`, `id`; derived from Zenodo `8261508`, CC BY 4.0).
+**Primary Training/Benchmark Dataset:** Official OpenMMLab **WildReceipt** (`https://download.openmmlab.com/mmocr/data/wildreceipt.tar`, 1,739 real-world receipt images: `train.txt` = 1,267, official `test.txt` = 472, 26 raw box classes).
+
+> **Migration Note (`archive/fatura2-v1`):** The project initially prototyped Phase 1 & sequence models on synthetic `mathieu1256/FATURA2-invoices` (preserved permanently under Git tag `archive/fatura2-v1`, where HMM reached `0.8947`, BiLSTM-CRF `0.9834`, and BiRNN-CRF `0.9976`). Forensic auditing proved FATURA2 saturated text-only sequence taggers via rigid template keywords and lacked `subtotal`, `tax_amount`, and `line_items` annotations. Migrating to real-world **WildReceipt** eliminates template keyword saturation, unlocks line-item/tax/tip SQL analytics, and lets `LayoutLMv3` demonstrate genuine 2D spatial layout gains.
 
 ### Mandatory Preprocessing Rules (Enforce Before Any Training)
-1. **Canonical Splits (`data/splits/`):**
-   - Carve a deterministic validation set out of HF `train` (e.g., 7,200 train / 1,400 val / 1,400 test) and save exact `id` lists to JSON. Every model MUST load splits exclusively from these files.
-   - Support two evaluation protocols in the split builder:
-     - **Standard / Intra-template split (`splits_intra.json`):** Stratified split matching HF train/test.
-     - **Inter-template / unseen-layout split (`splits_inter.json`):** Group by underlying invoice template so test layouts are never seen during training (prevents HMM/RNN layout memorization).
-2. **Label Mapping & BIO Conversion:**
-   - Inspect integer `ner_tags` and map them to explicit human-readable entity names.
-   - Filter or explicitly handle structural non-text placeholder tokens (e.g., `"table"`, `"logo"`).
-   - Convert contiguous entity spans into strict **BIO format** (`B-<ENTITY>`, `I-<ENTITY>`, `O`) and save the frozen label vocabulary to `configs/labels.json`.
+1. **Canonical Splits (`data/processed/splits_wildreceipt.json`, `split_mode = "official"`):**
+   - Preserve the official `test.txt` (`472` receipts) completely untouched as `test`.
+   - Deterministically partition `train.txt` (`1,267` receipts) into an `80/20` split (`1,014` train / `253` val, `seed=42`) stratified on rare entities (`TIPS`, `PROD_QUANTITY`, `TEL`, `SUBTOTAL`), saving exact `sample_id` lists to `data/processed/splits_wildreceipt.json`. Every model MUST load splits exclusively from this contract.
+2. **Option A Values-Only BIO Mapping (25 Contiguous IOB2 Labels):**
+   - Drop `Ignore` (`label == 0`) and blank/`*` unreadable transcripts; collapse each 8-point polygon quad into axis-aligned `[x0, y0, x1, y1]` clamped to actual raw PIL `(width, height)`.
+   - Map `Others` (`25`) and all 12 `*_key` classes (`Store_name_key`, `Total_key`, etc.) to `"O"` (`0`) so key headers stay external context anchors instead of keyword triggers.
+   - Map the 12 `*_value` classes to canonical entity names (`STORE_NAME`, `STORE_ADDR`, `TEL`, `DATE`, `TIME`, `PROD_ITEM`, `PROD_QUANTITY`, `PROD_PRICE`, `SUBTOTAL`, `TAX`, `TIPS`, `TOTAL`) and freeze `configs/labels.json` (`25` contiguous labels `0..24`).
+   - Expand multi-word boxes **after** box-level reading-order sorting, assigning `B-<ENTITY>` strictly to word 0 of each box and `I-<ENTITY>` to subsequent words inside that same box (never merging consecutive boxes of the same class).
 3. **Spatial Reading-Order Normalization:**
-   - Verify whether `tokens` follow true reading order. Implement a deterministic geometric sorter (cluster tokens into lines using Y-center tolerance, then sort left-to-right by X-min) and apply it identically to `(tokens, bboxes, ner_tags)` during data prep and live OCR output.
+   - Sort boxes top-to-bottom (`line_y_tolerance = 12` in `[0, 1000]` normalized space) and left-to-right using bounding boxes only (`reading_order.py`), and apply the same sorter to live OCR output.
 4. **Bounding-Box Normalization:**
-   - Normalize all bounding boxes to the standard `[0, 1000]` integer coordinate space (`[x0, y0, x1, y1]`) required by LayoutLMv3.
+   - Normalize all bounding boxes to standard `[0, 1000]` integer coordinates (`[x0, y0, x1, y1]`) required by LayoutLMv3.
 
 ---
 
 ## 3. System Architecture (4 Stages)
 
 ### Stage 1: Hybrid Ingestion & OCR (`src/idp_analytics/ingestion/`)
-- **Training Mode:** Reads pre-aligned `(image, tokens, bboxes, ner_tags)` directly from `FATURA2-invoices` (no OCR required during model training).
+- **Training Mode:** Reads pre-aligned `(image_path, tokens, bboxes, bio_tags)` directly from prepared WildReceipt Parquets / images (no OCR required during model training).
 - **Live Upload Mode (PDFs, PNG, JPG):**
   1. Detect whether a PDF contains an embedded selectable text layer (`PyMuPDF` / `pdfplumber`).
   2. **Digital PDF:** Extract word-level text and bounding boxes directly (zero OCR noise).
   3. **Scanned PDF / Image:** Apply OpenCV preprocessing (300 DPI rasterization, deskewing, adaptive contrast/denoising) -> run **PaddleOCR** (primary) or **EasyOCR** (configurable fallback) -> extract `(tokens, bboxes, ocr_confidences)`.
   4. Pass all outputs through the shared **Reading-Order Sorter** and normalize to a single `DocumentTokens` Pydantic contract.
-- **OCR Impact Evaluation Mode:** Run the best trained NER model on the `test` split twice—(a) on ground-truth FATURA2 `tokens` (oracle upper bound) and (b) on live OCR output from the `image` column—to quantify real-world OCR F1 degradation.
+- **OCR Impact Evaluation Mode:** Run the best trained NER model on the `test` split twice—(a) on ground-truth WildReceipt `tokens` (oracle upper bound) and (b) on live OCR output from the `image_path` receipts—to quantify real-world OCR F1 degradation.
 
 ### Stage 2: NLP Information Extraction & 5-Model Benchmark (`src/idp_analytics/models/`, `src/idp_analytics/evaluation/`)
-All five architectures MUST implement the shared `BaseSequenceTagger` interface (`fit`, `predict`, `save`, `load` in `src/idp_analytics/models/base.py`) using canonical `model_name` identifiers (`hmm`, `birnn` [or `birnn_crf`], `bilstm_crf`, `bigru_crf`, `bert`, `layoutlmv3`) and output word-level BIO tag sequences so evaluation is 100% apples-to-apples.
+All five architectures MUST implement the shared `BaseSequenceTagger` interface (`fit`, `predict`, `save`, `load` in `src/idp_analytics/models/base.py`) using canonical `model_name` identifiers (`hmm`, `birnn_crf`, `bilstm_crf`, `bigru_crf`, `bert`, `layoutlmv3`) and output word-level BIO tag sequences so evaluation is 100% apples-to-apples.
 
-1. **HMM (`src/idp_analytics/models/hmm/`) — *Pending*:**
-   - First-order supervised Hidden Markov Model with Viterbi decoding.
-   - **Mandatory OOV Handling:** Map rare/unseen tokens into lexical shape buckets (`[NUM]`, `[CURRENCY]`, `[DATE]`, `[EMAIL]`, `[PHONE]`, `[ALL_CAPS]`, `[INIT_CAP]`, `[MIXED_ALNUM]`) + Lidstone/Laplace smoothing so unseen invoice numbers/dates/vendors do not cause OOV collapse.
-2. **BiRNN-CRF (`src/idp_analytics/models/neural/rnn.py`) — *Pending*:**
-   - Bidirectional Vanilla RNN in PyTorch using the **same shared `LinearChainCRF` with strict IOB2 transition constraints** and the shared neural embedding/training stack (`WordCharEmbedding`, `SpanShuffleDataset`, `NeuralSequenceTrainer`) as BiLSTM-CRF and BiGRU-CRF, isolating the recurrent cell cleanly without CRF being a confounding factor.
-   - An optional no-CRF BiRNN run (`use_crf: false`) may also be logged as a secondary ablation for the final report.
-3. **BiLSTM-CRF (`src/idp_analytics/models/neural/bilstm_crf.py`) — *Completed*:**
-   - Built on the finalized shared neural stack in `src/idp_analytics/models/neural/`:
-     - `WordCharEmbedding` (`embeddings.py`): learned word embeddings + multi-kernel Char-CNN (`[2, 3, 4, 5]`) + 16 text-only lexical/orthographic & 1D relative-position features (`extract_lexical_features`), training-only `word_dropout`, `LayerNorm`, and `LockedDropout`.
-     - `LinearChainCRF` (`crf.py`): pure-PyTorch CRF with strict IOB2 transition masking (`build_iob2_constraint_masks`) and `float32` AMP safety.
-     - `SpanShuffleDataset` (`augmentation.py`): train-only span-preserving chunk permutation (`permute_bio_chunks`), paired with `NeuralSequenceTrainer` (`trainer.py`) supporting joint CRF + auxiliary class-balanced CE (`aux_ce_weight`, `aux_ce_label_smoothing`), rare-entity `WeightedRandomSampler` (`build_rare_entity_sample_weights`), inverse-sqrt `compute_balanced_class_weights`, separate `crf_weight_decay`, warmup + cosine annealing LR, and `ModelEMA`.
-   - **Verified `inter/test` Result (`reports/metrics/bilstm_crf_inter.json`):** `Micro-F1: 0.9834`, `Support-Filtered Macro-F1: 0.9852`, `Exact-Match Doc Accuracy: 90.50%`, `4,538,520` params, `17.57 MB` checkpoint (`artifacts/checkpoints/bilstm_crf_best_model.pt`), `25.88 ms/doc` avg latency (8/9 active entities at `1.0000`, `SELLER_NAME` at `0.8670`, `SELLER_SITE` zero-support in `inter/test`; error-driven progression `0.8427 -> 0.9518 -> 0.9834`).
-4. **BiGRU-CRF (`src/idp_analytics/models/neural/bigru_crf.py`) — *Pending*:**
+1. **HMM (`src/idp_analytics/models/hmm/`) — *Code Ready (Pending WildReceipt Run)*:**
+   - First-order supervised Hidden Markov Model with Viterbi decoding (`min_count: 10`, tuned for ~1,014 real receipts).
+   - **Mandatory OOV Handling:** Map rare/unseen tokens into lexical shape buckets (`[NUM]`, `[CURRENCY]`, `[DATE]`, `[EMAIL]`, `[PHONE]`, `[ALL_CAPS]`, `[INIT_CAP]`, `[MIXED_ALNUM]`) + Lidstone/Laplace smoothing so unseen receipt numbers/dates/vendors do not cause OOV collapse.
+2. **BiRNN-CRF (`src/idp_analytics/models/neural/rnn.py`) — *Code Ready (Pending WildReceipt Run)*:**
+   - Bidirectional Vanilla RNN in PyTorch using the **same shared `LinearChainCRF` with strict IOB2 transition constraints** and the shared neural embedding/training stack (`WordCharEmbedding`, `NeuralSequenceTrainer`) as BiLSTM-CRF and BiGRU-CRF, isolating the recurrent cell cleanly without CRF being a confounding factor.
+3. **BiLSTM-CRF (`src/idp_analytics/models/neural/bilstm_crf.py`) — *Code Ready (Pending WildReceipt Run)*:**
+   - Built on the finalized shared neural stack in `src/idp_analytics/models/neural/` (`WordCharEmbedding`, `LinearChainCRF`, `LockedDropout`, `LayerNorm`, `NeuralSequenceTrainer`), retuned for ~1,014 real receipts (`batch_size: 16`, `hidden_dim: 128`, `dropout: 0.40`, `word_dropout: 0.25`, `max_epochs: 40`, `span_shuffle_prob: 0.0`). Baseline FATURA2 run archived in `archive/fatura2-v1`.
+4. **BiGRU-CRF (`src/idp_analytics/models/neural/bigru_crf.py`) — *Code Ready (Pending WildReceipt Run)*:**
    - Same shared embedding + `LinearChainCRF` + `NeuralSequenceTrainer` stack as BiLSTM-CRF and BiRNN-CRF, replacing LSTM with GRU for a controlled parameter-count, training-speed, and F1 comparison.
 5. **Transformers (`src/idp_analytics/models/transformers/`) — *Pending*:**
-   - **5A — Text-Only Transformer (`bert-base-uncased` / `distilbert-base-uncased`, `model_name: bert`):** Pure text comparison against HMM/RNN/LSTM/GRU. Use first-subword BIO label alignment (`-100` loss masking on continuation subwords) and sliding-window chunking (max 512 tokens, 64-token stride) for long documents.
-   - **5B — Layout-Aware Transformer (`microsoft/layoutlmv3-base`, `model_name: layoutlmv3`):** Multimodal `(tokens + normalized bboxes + image)` model serving as the production extractor demonstrating the F1 jump from 2D layout awareness.
+   - **5A — Text-Only Transformer (`bert-base-uncased` / `distilbert-base-uncased`, `model_name: bert`):** Pure text comparison against HMM/RNN/LSTM/GRU. Use first-subword BIO label alignment (`-100` loss masking on continuation subwords).
+   - **5B — Layout-Aware Transformer (`microsoft/layoutlmv3-base`, `model_name: layoutlmv3`):** Multimodal `(tokens + normalized bboxes + image)` model serving as the production extractor demonstrating the F1 jump from 2D layout awareness on real-world receipts.
 
 #### Unified Evaluation Metrics (`src/idp_analytics/evaluation/`) — *Completed (`metrics.py` & `base.py`)*
-- **Primary:** Strict entity-level **Precision, Recall, Micro-F1, Macro-F1, and support-filtered Macro-F1** (computed strictly over entity classes with test support > 0) via `seqeval` (`mode="strict"`, `scheme=IOB2`) — never rely on raw token accuracy (which `O` and `BUYER` inflate).
-- **Per-Entity Breakdown:** F1 table across all active entity types (`TOTAL`, `INVOICE_DATE`, `DUE_DATE`, `INVOICE_NUMBER`, `SELLER_NAME`, `SELLER_SITE`, `BUYER`, `BILL_TO`, `SHIP_TO`, `TOTAL_WORDS`), explicitly flagging zero-support test classes (e.g., `SELLER_SITE` in `splits_inter` test).
-- **Class Imbalance Mitigation:** Supported via inverse-sqrt `compute_balanced_class_weights`, `build_rare_entity_sample_weights` + `WeightedRandomSampler`, and auxiliary calibrated CE (`aux_ce_weight`, `aux_ce_label_smoothing`) in neural models (and optional class-weighted loss in Transformer configs) to protect minority entities (`SELLER_SITE`, `DUE_DATE`, `SELLER_NAME`, `BILL_TO`).
+- **Primary:** Strict entity-level **Precision, Recall, Micro-F1, Macro-F1, and support-filtered Macro-F1** (computed strictly over entity classes with test support > 0) via `seqeval` (`mode="strict"`, `scheme=IOB2`) — never rely on raw token accuracy (which `O` inflates).
+- **Per-Entity Breakdown:** F1 table across all 12 active WildReceipt entity types (`STORE_NAME`, `STORE_ADDR`, `TEL`, `DATE`, `TIME`, `PROD_ITEM`, `PROD_QUANTITY`, `PROD_PRICE`, `SUBTOTAL`, `TAX`, `TIPS`, `TOTAL`).
+- **Class Imbalance Mitigation:** Supported via inverse-sqrt `compute_balanced_class_weights`, `build_rare_entity_sample_weights` + `WeightedRandomSampler`, and auxiliary calibrated CE (`aux_ce_weight`, `aux_ce_label_smoothing`) in neural models (and optional class-weighted loss in Transformer configs) to protect minority entities (`TIPS`, `PROD_QUANTITY`, `SUBTOTAL`).
 - **Operational Metrics:** Exact-match document accuracy, single-document inference latency (`avg_latency_ms`, `p95_latency_ms`), parameter count, and checkpoint size.
-- **Artifact & Checkpoint Output:** `save_metrics_report` writes per-model metrics to `reports/metrics/<model_name>_<split_mode>.json` (e.g., `reports/metrics/bilstm_crf_inter.json`), and `build_benchmark_summary` aggregates all JSONs into `reports/benchmark_summary.csv` and `reports/benchmark_summary.json`. Per `.gitignore`, small sequence/HMM checkpoints (`< 50 MB`) are tracked at `artifacts/checkpoints/<model_name>_best_model.pt`, whereas heavy Transformer weights (`> 50 MB`: BERT, LayoutLMv3) stay out of regular Git and are distributed via Hugging Face Hub or GitHub Releases.
+- **Artifact & Checkpoint Output:** `save_metrics_report` writes per-model metrics to `reports/metrics/<model_name>_<split_mode>.json` (e.g., `reports/metrics/bilstm_crf_official.json`), and `build_benchmark_summary` aggregates all JSONs into `reports/benchmark_summary.csv` and `reports/benchmark_summary.json`. Per `.gitignore`, small sequence/HMM checkpoints (`< 50 MB`) are tracked at `artifacts/checkpoints/<model_name>_best_model.pt`, whereas heavy Transformer weights (`> 50 MB`: BERT, LayoutLMv3) stay out of regular Git and are distributed via Hugging Face Hub or GitHub Releases.
 
 ### Stage 3: Normalization & Dual Storage (`src/idp_analytics/storage/`)
 #### Deterministic Post-Processing (`src/idp_analytics/storage/normalizer.py`)
@@ -93,9 +89,9 @@ Convert raw BIO spans into clean, queryable database values before insertion:
 
 #### PostgreSQL Schema (`src/idp_analytics/storage/postgres/`)
 Managed via SQLAlchemy + Alembic migrations, synchronized by shared `doc_id` (UUID):
-- `documents`: `doc_id (PK)`, `filename`, `doc_type` (`invoice | receipt | report`), `source` (`fatura2 | upload`), `upload_timestamp`, `raw_text`, `summary`, `extraction_model`, `avg_confidence`, `needs_review`, `status`.
-- `invoices`: `doc_id (PK/FK)`, `invoice_number`, `seller_name`, `seller_address`, `seller_email`, `buyer_name`, `buyer_address`, `invoice_date (DATE)`, `due_date (DATE)`, `subtotal (NUMERIC)`, `tax_amount (NUMERIC)`, `discount_amount (NUMERIC)`, `total_amount (NUMERIC)`, `currency (VARCHAR(10))`, `payment_terms (TEXT)`.
-- `line_items` *(optional / Phase 2)*: `item_id (PK)`, `doc_id (FK)`, `description`, `quantity (NUMERIC)`, `unit_price (NUMERIC)`, `line_total (NUMERIC)`.
+- `documents`: `doc_id (PK)`, `filename`, `doc_type` (`invoice | receipt | report`), `source` (`wildreceipt | upload`), `upload_timestamp`, `raw_text`, `summary`, `extraction_model`, `avg_confidence`, `needs_review`, `status`.
+- `invoices`: `doc_id (PK/FK)`, `invoice_number`, `seller_name`, `seller_address`, `seller_phone`, `seller_email`, `buyer_name`, `buyer_address`, `invoice_date (DATE)`, `due_date (DATE)`, `receipt_time`, `subtotal (NUMERIC)`, `tax_amount (NUMERIC)`, `tip_amount (NUMERIC)`, `discount_amount (NUMERIC)`, `total_amount (NUMERIC)`, `currency (VARCHAR(10))`, `payment_terms (TEXT)`.
+- `line_items`: `item_id (PK)`, `doc_id (FK)`, `description`, `quantity (NUMERIC)`, `unit_price (NUMERIC)`, `line_total (NUMERIC)`.
 - `chat_sessions` & `chat_messages`: Store conversation history, routed intent, generated SQL, retrieved `doc_id`s, and chart JSON specs.
 - **Security Role:** Provision a dedicated PostgreSQL `analytics_readonly` role with `SELECT`-only privileges for Text-to-SQL execution.
 
@@ -296,13 +292,11 @@ idp-conversational-analytics/
 Build strictly in phases so every interface is verified before scaling up:
 
 - [x] **Phase 0 — Repo & Infrastructure Bootstrap:** Write `plan.md`, scaffold repository structure, create `pyproject.toml`, `.env.example`, `.gitignore`, `docker-compose.yml` (PostgreSQL + `analytics_readonly` role + ChromaDB), `scripts/init_postgres.sql`, base YAML configs, and `src/idp_analytics/schemas.py`.
-- [x] **Phase 1 — EDA & Frozen Data Contract:** Run `01_eda_fatura2.ipynb` to audit classes, token lengths, `"table"`/`"logo"` placeholders, and template distributions; generate `reports/fatura2_eda_audit.json` + `reports/figures/audit_overlays/`. Implement `bio_converter.py`, `reading_order.py`, `splitter.py`, `pytorch_dataset.py` (`Vocabulary`, `InvoiceSequenceDataset`, `LayoutLMv3RawDataset`, `load_text_split`, `compute_class_weights`), and freeze `configs/labels.json` + `splits_intra.json` / `splits_inter.json`.
+- [x] **Phase 1 — EDA & Frozen Data Contract (WildReceipt):** Migrate from synthetic FATURA2 (`archive/fatura2-v1`) to official OpenMMLab WildReceipt (`1,014` train / `253` val / `472` test); implement `download.py`, `bio_converter.py` (Option A 25-tag values-only IOB2), `reading_order.py`, `splitter.py` (stratified split), `pytorch_dataset.py`, and freeze `configs/labels.json` + `data/processed/splits_wildreceipt.json` + `reports/wildreceipt_eda_audit.json`.
 - [ ] **Phase 2 — Ingestion & OCR Pipeline:** Build digital PDF parser + OpenCV preprocessor + PaddleOCR/EasyOCR wrapper returning the exact `DocumentTokens` schema. Add unit tests verifying reading-order stability.
-- [ ] **Phase 3 — 5-Model NLP Benchmark:**
-  - [x] Implement shared `BaseSequenceTagger` (`base.py`), strict `seqeval` evaluation harness (`evaluation/metrics.py`: `evaluate_bio_predictions`, `save_metrics_report`, `build_benchmark_summary`), shared PyTorch neural stack (`embeddings.py`, `crf.py`, `augmentation.py`, `trainer.py`), `scripts/train.py`, and `notebooks/02_kaggle_train_seq.ipynb`.
-  - [x] Implement and train **BiLSTM-CRF** (`bilstm_crf`) on Kaggle GPU (`inter/test`: `Micro-F1: 0.9834`, `Support-Filtered Macro-F1: 0.9852`, `Exact-Match Doc Accuracy: 90.50%`, `17.57 MB` checkpoint saved at `artifacts/checkpoints/bilstm_crf_best_model.pt`).
-  - [ ] Implement and evaluate **HMM** (`hmm`) locally first to benchmark the statistical baseline.
-  - [ ] Implement and train **BiRNN-CRF** (`birnn` / `birnn_crf`, sharing `LinearChainCRF` + neural stack; optional no-CRF ablation) and **BiGRU-CRF** (`bigru_crf`) on Kaggle GPUs.
+- [ ] **Phase 3 — 5-Model NLP Benchmark (WildReceipt):**
+  - [x] Implement shared `BaseSequenceTagger` (`base.py`), strict `seqeval` evaluation harness (`evaluation/metrics.py`), `HMMTagger` (`hmm`), shared PyTorch neural stack (`embeddings.py`, `crf.py`, `augmentation.py`, `trainer.py`), `BiRNNCRF` (`birnn_crf`), `BiLSTMCRF` (`bilstm_crf`), `BiGRUCRF` (`bigru_crf`), `scripts/train.py`, and `notebooks/02_kaggle_train_seq.ipynb`.
+  - [ ] Train & tune **HMM** (`hmm`) locally and **BiRNN-CRF / BiLSTM-CRF / BiGRU-CRF** on Kaggle GPU on WildReceipt (`official` split) and commit `reports/metrics/<model>_official.json` + `<50 MB` checkpoints.
   - [ ] Implement **BERT/DistilBERT** (`bert`, subword alignment) and **LayoutLMv3** (`layoutlmv3`, 2D bboxes + image) plus `notebooks/03_kaggle_train_tfm.ipynb` and train on Kaggle GPUs (host `> 50 MB` checkpoints on Hugging Face Hub or GitHub Releases).
   - [ ] Run `evaluate_all.py` + Colab OCR-degradation benchmark (`04_colab_ocr_eval.ipynb`).
 - [ ] **Phase 4 — Normalization & Dual Storage:** Build `normalizer.py`, PostgreSQL ORM/repository, ChromaDB chunker/indexer, and `scripts/seed_local_db.py` to populate a local 200-invoice test database + vector store.

@@ -1,15 +1,13 @@
 # =============================================================================
 # HMM Tagger Configuration: first-order supervised HMM with Viterbi decoding
 # =============================================================================
-# Tuned on the inter-template validation split only (val micro-F1 0.974).
+# Retuned for WildReceipt (~1,014 real receipts) so domain words stay in vocab.
 
 model:
-  # Words seen fewer times than this in train are replaced by their shape bucket. Every template
-  # has 200 invoices, so 400 keeps general invoice words and drops template-specific ones.
-  min_count: 400
+  min_count: 10
   lowercase: true        # Merge "TOTAL" and "Total" (shape buckets still use the original case)
   transition_alpha: 1.0  # Lidstone smoothing for start and transition probabilities
   emission_alpha: 0.01   # Lidstone smoothing for emission probabilities
 
 training:
-  split_mode: inter
+  split_mode: official

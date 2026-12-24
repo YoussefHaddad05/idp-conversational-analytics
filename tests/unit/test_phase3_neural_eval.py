@@ -264,7 +264,7 @@ def test_train_cli_bilstm_crf_smoke_test(tmp_path: Path) -> None:
         "--config",
         "configs/models/bilstm_crf.yaml",
         "--split",
-        "inter",
+        "official",
         "--output-dir",
         str(ckpt_dir),
         "--metrics-dir",
@@ -279,7 +279,7 @@ def test_train_cli_bilstm_crf_smoke_test(tmp_path: Path) -> None:
     assert proc.returncode == 0, f"Smoke test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
 
     ckpt_path = ckpt_dir / "bilstm_crf" / "best_model.pt"
-    metrics_path = metrics_dir / "bilstm_crf_inter.json"
+    metrics_path = metrics_dir / "bilstm_crf_official.json"
     summary_csv = metrics_dir.parent / "benchmark_summary.csv"
     assert ckpt_path.exists()
     assert metrics_path.exists()
@@ -288,7 +288,7 @@ def test_train_cli_bilstm_crf_smoke_test(tmp_path: Path) -> None:
     with metrics_path.open("r", encoding="utf-8") as fh:
         metrics = json.load(fh)
     assert metrics["model_name"] == "bilstm_crf"
-    assert metrics["split_mode"] == "inter"
+    assert metrics["split_mode"] == "official"
     assert metrics["num_docs"] == 32
     assert metrics["param_count"] > 0
     assert metrics["avg_latency_ms"] is not None

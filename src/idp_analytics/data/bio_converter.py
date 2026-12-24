@@ -1,4 +1,4 @@
-"""Placeholder filtering, strict BIO tag conversion, and frozen label vocabulary."""
+"""Box-boundary BIO conversion, IOB2 validation, and frozen 25-tag label vocabulary."""
 
 from __future__ import annotations
 
@@ -14,10 +14,10 @@ def filter_placeholder_tokens(
     tokens: Sequence[str],
     bboxes: Sequence[Sequence[int]],
     ner_tags: Sequence[int],
-    placeholder_tokens: Sequence[str] = ("table", "logo"),
-    placeholder_tag_ids: Sequence[int] = (10, 11),
+    placeholder_tokens: Sequence[str] = ("", "*"),
+    placeholder_tag_ids: Sequence[int] = (0,),
 ) -> tuple[list[str], list[list[int]], list[int]]:
-    """Remove non-text structural placeholders and empty tokens while keeping alignment."""
+    """Remove ignored tags, empty transcripts, and placeholder strings while keeping alignment."""
     n_tokens = len(tokens)
     if len(bboxes) != n_tokens or len(ner_tags) != n_tokens:
         raise ValueError("tokens, bboxes, and ner_tags must have identical lengths.")
@@ -44,21 +44,76 @@ def filter_placeholder_tokens(
     return kept_tokens, kept_bboxes, kept_tags
 
 
+def expand_boxes_to_word_bio(
+    box_texts: Sequence[str],
+    box_bboxes: Sequence[Sequence[int]],
+    box_labels: Sequence[int],
+    raw_tag_to_entity: Mapping[int, str],
+    o_tag: str = "O",
+) -> tuple[list[str], list[list[int]], list[str]]:
+    """Expand reading-order sorted boxes into word-level IOB2 tokens without merging boxes.
+
+    Each non-O box initiates a fresh `B-<ENTITY>` on its first word and `I-<ENTITY>` on
+    subsequent words inside the same box so adjacent boxes of the same class (e.g., stacked
+    `PROD_ITEM` or `PROD_PRICE` rows) remain distinct spans in strict `seqeval` evaluation.
+    """
+    n_boxes = len(box_texts)
+    if len(box_bboxes) != n_boxes or len(box_labels) != n_boxes:
+        raise ValueError("box_texts, box_bboxes, and box_labels must have identical lengths.")
+
+    out_tokens: list[str] = []
+    out_bboxes: list[list[int]] = []
+    out_bio: list[str] = []
+
+    for text, box, raw_lbl in zip(box_texts, box_bboxes, box_labels, strict=True):
+        lbl_id = int(raw_lbl)
+        if lbl_id not in raw_tag_to_entity:
+            raise KeyError(f"Unknown raw label ID {lbl_id} not in raw_tag_to_entity.")
+        words = str(text).strip().split()
+        if not words:
+            continue
+        entity = str(raw_tag_to_entity[lbl_id])
+        box_coords = [int(c) for c in box]
+        for w_idx, word in enumerate(words):
+            out_tokens.append(word)
+            out_bboxes.append(list(box_coords))
+            if entity == o_tag:
+                out_bio.append(o_tag)
+            elif w_idx == 0:
+                out_bio.append(f"B-{entity}")
+            else:
+                out_bio.append(f"I-{entity}")
+
+    return out_tokens, out_bboxes, out_bio
+
+
+def validate_bio_sequence(bio_tags: Sequence[str], o_tag: str = "O") -> list[int]:
+    """Return indices with invalid IOB2 transitions (empty list means 100% valid)."""
+    invalid_indices: list[int] = []
+    for idx, tag in enumerate(bio_tags):
+        if tag == o_tag:
+            continue
+        if tag.startswith("B-"):
+            continue
+        if tag.startswith("I-"):
+            entity = tag[2:]
+            if idx == 0:
+                invalid_indices.append(idx)
+                continue
+            prev = bio_tags[idx - 1]
+            if prev not in (f"B-{entity}", f"I-{entity}"):
+                invalid_indices.append(idx)
+            continue
+        invalid_indices.append(idx)
+    return invalid_indices
+
+
 def convert_tags_to_bio(
     ner_tags: Sequence[int],
     raw_tag_to_entity: Mapping[int, str],
     o_tag: str = "O",
 ) -> list[str]:
-    """Convert contiguous raw integer entity tags into strict BIO label sequences.
-
-    Args:
-        ner_tags: Sequence of integer entity IDs in reading order.
-        raw_tag_to_entity: Mapping from integer tag ID to entity name (or `o_tag`).
-        o_tag: Outside label string (default `"O"`).
-
-    Returns:
-        List of BIO tag strings (`B-<ENTITY>`, `I-<ENTITY>`, or `O`).
-    """
+    """Convert contiguous raw integer entity tags into strict IOB2 label sequences."""
     bio_tags: list[str] = []
     prev_entity: str | None = None
 
@@ -81,10 +136,10 @@ def convert_tags_to_bio(
 
 def build_label_vocab(
     raw_tag_to_entity: Mapping[int, str],
-    placeholder_tag_ids: Sequence[int] = (10, 11),
+    placeholder_tag_ids: Sequence[int] = (0,),
     o_tag: str = "O",
 ) -> dict[str, Any]:
-    """Build deterministic frozen BIO label vocabulary (`label2id`, `id2label`, `entity_types`)."""
+    """Build deterministic frozen IOB2 label vocabulary (`label2id`, `id2label`, `entity_types`)."""
     placeholder_set = {int(t) for t in placeholder_tag_ids}
     entity_types: list[str] = []
     for tag_id in sorted(raw_tag_to_entity):

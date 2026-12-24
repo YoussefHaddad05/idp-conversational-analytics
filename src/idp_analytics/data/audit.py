@@ -1,287 +1,219 @@
-"""Ground-truth EDA audit for mathieu1256/FATURA2-invoices.
-
-Inspects Hugging Face features, bbox coordinate ranges, template signatures,
-ner_tag distributions, placeholder tokens, sequence length percentiles,
-reading-order monotonicity, and train/test template overlap before freezing
-preprocessing contracts.
-"""
+"""Ground-truth EDA audit and visual bbox/BIO overlay generator for WildReceipt."""
 
 from __future__ import annotations
 
 import json
 import logging
-from collections import Counter, defaultdict
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from datasets import DatasetDict
+import pandas as pd
+from PIL import Image, ImageDraw
 
 from idp_analytics.config import DatasetConfig, load_dataset_config, resolve_path
-from idp_analytics.data.download import get_dataset_features_summary, load_fatura2_dataset
-from idp_analytics.data.splitter import compute_template_signature
+from idp_analytics.data.bio_converter import validate_bio_sequence
 
 logger = logging.getLogger(__name__)
 
-
-def _bbox_is_reading_order(
-    bboxes: list[list[float | int]],
-    y_tol: float = 12.0,
-) -> tuple[bool, int]:
-    """Check if a sequence of [x0, y0, x1, y1] boxes follows top-to-bottom, left-to-right order."""
-    if len(bboxes) <= 1:
-        return True, 0
-    inversions = 0
-    for idx in range(len(bboxes) - 1):
-        ax0, ay0, _, ay1 = bboxes[idx]
-        bx0, by0, _, by1 = bboxes[idx + 1]
-        ay_center = 0.5 * (ay0 + ay1)
-        by_center = 0.5 * (by0 + by1)
-        if by_center < ay_center - y_tol or (
-            abs(by_center - ay_center) <= y_tol and bx0 < ax0 - 2
-        ):
-            inversions += 1
-    return inversions == 0, inversions
+_OVERLAY_PALETTE = [
+    "#E63946",
+    "#1D3557",
+    "#2A9D8F",
+    "#E76F51",
+    "#6A4C93",
+    "#264653",
+    "#D62828",
+    "#0077B6",
+    "#588157",
+    "#9B2226",
+    "#3A86FF",
+    "#8338EC",
+]
 
 
-def _tags_look_class_grouped(ner_tags: list[int], o_tag_id: int = 13) -> bool:
-    """Heuristic: check if non-O entity tags appear as single contiguous blocks per tag."""
-    seen_finished: set[int] = set()
-    prev = None
-    for tag in ner_tags:
-        if tag != prev:
-            if prev is not None and prev != o_tag_id:
-                seen_finished.add(prev)
-            if tag != o_tag_id and tag in seen_finished:
-                return False
-            prev = tag
-    return len(seen_finished) > 1
+def _split_stats(df: pd.DataFrame, entity_types: Sequence[str]) -> dict[str, Any]:
+    lengths = df["num_tokens"].to_numpy(dtype=np.int64)
+    span_counts: Counter[str] = Counter()
+    doc_counts: Counter[str] = Counter()
+    invalid_bio = 0
+    invalid_bboxes = 0
+    length_mismatch = 0
 
+    for row in df.itertuples(index=False):
+        tokens = list(row.tokens)
+        bboxes = list(row.bboxes)
+        bio_tags = list(row.bio_tags)
+        label_ids = list(row.label_ids)
+        if not (len(tokens) == len(bboxes) == len(bio_tags) == len(label_ids)):
+            length_mismatch += 1
+        if validate_bio_sequence(bio_tags):
+            invalid_bio += 1
+        for box in bboxes:
+            x0, y0, x1, y1 = (int(c) for c in box)
+            if not (0 <= x0 <= x1 <= 1000 and 0 <= y0 <= y1 <= 1000):
+                invalid_bboxes += 1
 
-def run_fatura2_audit(
-    ds: DatasetDict | None = None,
-    dataset_config: DatasetConfig | None = None,
-    output_path: str | Path | None = None,
-    sample_reading_order_n: int = 100,
-) -> dict[str, Any]:
-    """Run a comprehensive ground-truth audit on FATURA2-invoices and save JSON report."""
-    cfg = dataset_config or load_dataset_config()
-    dataset = ds if ds is not None else load_fatura2_dataset(cfg)
-    features_summary = get_dataset_features_summary(dataset)
-    raw_tag_map = cfg.preprocessing.raw_tag_to_entity
-    o_tag_id = cfg.preprocessing.o_tag_id
+        seen_in_doc: set[str] = set()
+        for tag in bio_tags:
+            tag_s = str(tag)
+            if tag_s.startswith("B-"):
+                ent = tag_s[2:]
+                span_counts[ent] += 1
+                seen_in_doc.add(ent)
+        for ent in seen_in_doc:
+            doc_counts[ent] += 1
 
-    # Collect all template signatures globally so T00..T49 match splitter.py
-    all_sigs: set[tuple[Any, ...]] = set()
-    split_sigs: dict[str, list[tuple[Any, ...]]] = {}
-    for split_name in dataset:
-        split_meta = dataset[split_name].select_columns(["bboxes", "ner_tags"])
-        sigs = [
-            compute_template_signature(r["bboxes"], r["ner_tags"])
-            for r in split_meta
-        ]
-        split_sigs[split_name] = sigs
-        all_sigs.update(sigs)
-    sig_to_template_id = {sig: f"T{idx:02d}" for idx, sig in enumerate(sorted(all_sigs))}
-
-    split_reports: dict[str, Any] = {}
-    templates_by_split: dict[str, set[str]] = {}
-
-    for split_name in dataset:
-        split_full = dataset[split_name]
-        cols = [c for c in ("id", "tokens", "bboxes", "ner_tags") if c in split_full.column_names]
-        split_meta = split_full.select_columns(cols)
-        template_ids = [sig_to_template_id[s] for s in split_sigs[split_name]]
-        template_counts = Counter(template_ids)
-        templates_by_split[split_name] = set(template_counts.keys())
-
-        ids: list[str] = []
-        lengths: list[int] = []
-        tag_counts: Counter[int] = Counter()
-        placeholder_counts: Counter[str] = Counter()
-        placeholder_tags: dict[str, Counter[str]] = defaultdict(Counter)
-        sample_tokens_per_tag: dict[str, list[str]] = defaultdict(list)
-
-        bbox_mins = [float("inf")] * 4
-        bbox_maxs = [float("-inf")] * 4
-        invalid_bboxes = 0
-
-        for row in split_meta:
-            sample_id = str(row["id"])
-            tokens: list[str] = row["tokens"]
-            bboxes: list[list[float | int]] = row["bboxes"]
-            ner_tags: list[int] = row["ner_tags"]
-
-            ids.append(sample_id)
-            lengths.append(len(tokens))
-
-            for tok, box, tag_id in zip(tokens, bboxes, ner_tags, strict=False):
-                tid = int(tag_id)
-                tag_counts[tid] += 1
-                tag_label = raw_tag_map.get(tid, str(tid))
-
-                stripped = tok.strip()
-                lower = stripped.lower()
-                if stripped == "":
-                    placeholder_counts["<EMPTY_OR_WHITESPACE>"] += 1
-                    placeholder_tags["<EMPTY_OR_WHITESPACE>"][tag_label] += 1
-                elif lower in {"table", "logo", "[table]", "[logo]", "<table>", "<logo>"}:
-                    placeholder_counts[lower] += 1
-                    placeholder_tags[lower][tag_label] += 1
-
-                if (
-                    len(sample_tokens_per_tag[tag_label]) < 12
-                    and stripped
-                    and stripped not in sample_tokens_per_tag[tag_label]
-                ):
-                    sample_tokens_per_tag[tag_label].append(stripped)
-
-                if len(box) == 4:
-                    for i in range(4):
-                        val = float(box[i])
-                        bbox_mins[i] = min(bbox_mins[i], val)
-                        bbox_maxs[i] = max(bbox_maxs[i], val)
-                    if box[0] > box[2] or box[1] > box[3]:
-                        invalid_bboxes += 1
-
-        # Sample image dimensions
-        image_sizes: list[list[int]] = []
-        if "image" in split_full.column_names:
-            for idx in range(min(25, len(split_full))):
-                img = split_full[idx]["image"]
-                if hasattr(img, "size"):
-                    image_sizes.append([int(img.size[0]), int(img.size[1])])
-
-        # Sample invoices across distinct templates for reading-order check
-        sampled_indices: list[int] = []
-        seen_tpls: set[str] = set()
-        for idx, tpl in enumerate(template_ids):
-            if tpl not in seen_tpls:
-                sampled_indices.append(idx)
-                seen_tpls.add(tpl)
-            if len(sampled_indices) >= sample_reading_order_n:
-                break
-        if len(sampled_indices) < min(sample_reading_order_n, len(split_meta)):
-            for idx in range(len(split_meta)):
-                if idx not in sampled_indices:
-                    sampled_indices.append(idx)
-                if len(sampled_indices) >= min(sample_reading_order_n, len(split_meta)):
-                    break
-
-        ordered_count = 0
-        total_inversions = 0
-        class_grouped_count = 0
-        reading_order_examples: list[dict[str, Any]] = []
-
-        bbox_y_span = (bbox_maxs[3] - bbox_mins[1]) if bbox_maxs[3] > bbox_mins[1] else 1000.0
-        y_tol = 0.012 * bbox_y_span
-
-        for idx in sampled_indices:
-            row = split_meta[idx]
-            is_ordered, inv = _bbox_is_reading_order(row["bboxes"], y_tol=y_tol)
-            if is_ordered:
-                ordered_count += 1
-            total_inversions += inv
-            if _tags_look_class_grouped(row["ner_tags"], o_tag_id=o_tag_id):
-                class_grouped_count += 1
-            if not is_ordered and len(reading_order_examples) < 5:
-                reading_order_examples.append(
-                    {
-                        "id": str(row["id"]),
-                        "template_id": template_ids[idx],
-                        "num_tokens": len(row["tokens"]),
-                        "inversions": inv,
-                        "first_10_tokens": row["tokens"][:10],
-                        "first_10_bboxes": row["bboxes"][:10],
-                        "first_10_tags": row["ner_tags"][:10],
-                    }
-                )
-
-        len_arr = np.asarray(lengths, dtype=np.int64)
-        freq_table = []
-        for tag_id, count in sorted(tag_counts.items(), key=lambda x: x[0]):
-            label = raw_tag_map.get(tag_id, str(tag_id))
-            freq_table.append(
-                {
-                    "tag_id": tag_id,
-                    "label": label,
-                    "count": int(count),
-                    "sample_tokens": sample_tokens_per_tag.get(label, [])[:8],
-                }
-            )
-
-        split_reports[split_name] = {
-            "num_rows": len(split_meta),
-            "sample_ids": ids[:10],
-            "num_unique_templates": len(template_counts),
-            "template_count_min_max": [
-                min(template_counts.values()) if template_counts else 0,
-                max(template_counts.values()) if template_counts else 0,
-            ],
-            "template_counts": dict(sorted(template_counts.items())),
-            "bbox_coordinate_range": {
-                "min_x0_y0_x1_y1": [None if v == float("inf") else v for v in bbox_mins],
-                "max_x0_y0_x1_y1": [None if v == float("-inf") else v for v in bbox_maxs],
-                "invalid_min_gt_max_count": invalid_bboxes,
-                "sample_image_wh": image_sizes[:5],
-            },
-            "sequence_length_stats": {
-                "min": int(len_arr.min()) if len(len_arr) else 0,
-                "mean": round(float(len_arr.mean()), 2) if len(len_arr) else 0.0,
-                "p50": int(np.percentile(len_arr, 50)) if len(len_arr) else 0,
-                "p90": int(np.percentile(len_arr, 90)) if len(len_arr) else 0,
-                "p95": int(np.percentile(len_arr, 95)) if len(len_arr) else 0,
-                "p99": int(np.percentile(len_arr, 99)) if len(len_arr) else 0,
-                "max": int(len_arr.max()) if len(len_arr) else 0,
-                "pct_over_512": round(float((len_arr > 512).mean() * 100.0), 2)
-                if len(len_arr)
-                else 0.0,
-            },
-            "ner_tag_frequencies": freq_table,
-            "placeholder_tokens": {
-                "counts": dict(placeholder_counts),
-                "tag_breakdown": {k: dict(v) for k, v in placeholder_tags.items()},
-            },
-            "reading_order_check": {
-                "sampled_invoices": len(sampled_indices),
-                "already_in_reading_order_count": ordered_count,
-                "out_of_order_count": len(sampled_indices) - ordered_count,
-                "total_inversions": total_inversions,
-                "avg_inversions_per_doc": round(total_inversions / max(1, len(sampled_indices)), 2),
-                "class_grouped_heuristic_count": class_grouped_count,
-                "examples_out_of_order": reading_order_examples,
-            },
-        }
-
-    train_tpls = templates_by_split.get("train", set())
-    test_tpls = templates_by_split.get("test", set())
-    overlap = sorted(train_tpls & test_tpls)
-
-    audit_report = {
-        "features_schema": features_summary,
-        "raw_tag_to_entity": {str(k): v for k, v in sorted(raw_tag_map.items())},
-        "splits": split_reports,
-        "template_overlap_audit": {
-            "total_unique_templates": len(sig_to_template_id),
-            "train_unique_templates": len(train_tpls),
-            "test_unique_templates": len(test_tpls),
-            "overlap_count": len(overlap),
-            "train_only_templates": sorted(train_tpls - test_tpls),
-            "test_only_templates": sorted(test_tpls - train_tpls),
-            "overlapping_templates": overlap,
+    return {
+        "num_docs": int(len(df)),
+        "total_tokens": int(lengths.sum()) if len(lengths) else 0,
+        "token_length_stats": {
+            "min": int(lengths.min()) if len(lengths) else 0,
+            "mean": round(float(lengths.mean()), 2) if len(lengths) else 0.0,
+            "p50": int(np.percentile(lengths, 50)) if len(lengths) else 0,
+            "p90": int(np.percentile(lengths, 90)) if len(lengths) else 0,
+            "p95": int(np.percentile(lengths, 95)) if len(lengths) else 0,
+            "p99": int(np.percentile(lengths, 99)) if len(lengths) else 0,
+            "max": int(lengths.max()) if len(lengths) else 0,
+            "docs_over_512": int((lengths > 512).sum()) if len(lengths) else 0,
         },
+        "invalid_bio_docs": invalid_bio,
+        "invalid_bboxes": invalid_bboxes,
+        "length_mismatches": length_mismatch,
+        "entity_spans": {ent: int(span_counts[ent]) for ent in entity_types},
+        "entity_docs": {ent: int(doc_counts[ent]) for ent in entity_types},
     }
 
-    target_path = output_path if output_path is not None else cfg.outputs.audit_path
-    resolved_out = resolve_path(target_path)
-    resolved_out.parent.mkdir(parents=True, exist_ok=True)
-    with resolved_out.open("w", encoding="utf-8") as fh:
-        json.dump(audit_report, fh, indent=2)
 
-    logger.info("Saved FATURA2 EDA audit report to %s", resolved_out)
-    return audit_report
+def run_wildreceipt_audit(
+    df_train: pd.DataFrame,
+    df_val: pd.DataFrame,
+    df_test: pd.DataFrame,
+    labels_cfg: Mapping[str, Any],
+    splits_data: Mapping[str, Any],
+    *,
+    dataset_config: DatasetConfig | None = None,
+    output_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Audit processed WildReceipt splits for schema validity, overlaps, lengths, and support."""
+    cfg = dataset_config or load_dataset_config()
+    entity_types = [str(e) for e in labels_cfg["entity_types"]]
+
+    tr_ids = set(df_train["sample_id"].astype(str))
+    va_ids = set(df_val["sample_id"].astype(str))
+    te_ids = set(df_test["sample_id"].astype(str))
+
+    splits_summary = {
+        "train": _split_stats(df_train, entity_types),
+        "val": _split_stats(df_val, entity_types),
+        "test": _split_stats(df_test, entity_types),
+    }
+
+    report: dict[str, Any] = {
+        "dataset": cfg.dataset.name,
+        "archive_url": cfg.dataset.archive_url,
+        "label_schema": {
+            "num_labels": int(labels_cfg["num_labels"]),
+            "entity_types": entity_types,
+            "o_tag": str(labels_cfg["o_tag"]),
+            "values_only": True,
+        },
+        "split_protocol": splits_data.get("protocol", "wildreceipt_official"),
+        "split_counts": {
+            "train": len(df_train),
+            "val": len(df_val),
+            "test": len(df_test),
+            "total": len(df_train) + len(df_val) + len(df_test),
+        },
+        "overlap_audit": {
+            "train_val_overlap": len(tr_ids & va_ids),
+            "train_test_overlap": len(tr_ids & te_ids),
+            "val_test_overlap": len(va_ids & te_ids),
+        },
+        "splits": splits_summary,
+        "max_tokens_overall": max(
+            s["token_length_stats"]["max"] for s in splits_summary.values()
+        ),
+        "total_invalid_bio_docs": sum(s["invalid_bio_docs"] for s in splits_summary.values()),
+        "total_invalid_bboxes": sum(s["invalid_bboxes"] for s in splits_summary.values()),
+    }
+
+    target = output_path if output_path is not None else cfg.outputs.audit_path
+    resolved = resolve_path(target)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    with resolved.open("w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2)
+    logger.info("Saved WildReceipt EDA audit report to %s", resolved)
+    return report
 
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-    run_fatura2_audit()
+def generate_audit_overlays(
+    df_train: pd.DataFrame,
+    df_val: pd.DataFrame,
+    df_test: pd.DataFrame,
+    raw_dir: str | Path = "data/raw/wildreceipt",
+    overlays_dir: str | Path = "reports/figures/audit_overlays",
+    entity_types: Sequence[str] = (),
+) -> list[Path]:
+    """Render annotated bounding-box & BIO overlay PNGs for visual inspection."""
+    resolved_raw = resolve_path(raw_dir)
+    resolved_out = resolve_path(overlays_dir)
+    resolved_out.mkdir(parents=True, exist_ok=True)
+
+    # Clear stale overlays (e.g. from FATURA2) before regenerating
+    for old_png in resolved_out.glob("*.png"):
+        old_png.unlink()
+
+    color_map = {
+        ent: _OVERLAY_PALETTE[idx % len(_OVERLAY_PALETTE)]
+        for idx, ent in enumerate(entity_types)
+    }
+
+    # Select representative samples: TIPS receipts + general receipts from train/val/test
+    selected: list[tuple[str, pd.Series]] = []
+    for split_name, df, target_n in (("train", df_train, 3), ("val", df_val, 2), ("test", df_test, 3)):
+        tips_rows = [
+            row for _, row in df.iterrows() if any(str(t) == "B-TIPS" for t in row["bio_tags"])
+        ]
+        other_rows = [
+            row for _, row in df.iterrows() if not any(str(t) == "B-TIPS" for t in row["bio_tags"])
+        ]
+        chosen = tips_rows[:1] + other_rows[: max(0, target_n - (1 if tips_rows else 0))]
+        for row in chosen[:target_n]:
+            selected.append((split_name, row))
+
+    saved_paths: list[Path] = []
+    for split_name, row in selected:
+        img_path = resolved_raw / str(row["image_path"])
+        with Image.open(img_path) as im:
+            canvas = im.convert("RGB")
+        w, h = canvas.size
+        draw = ImageDraw.Draw(canvas)
+
+        seen_boxes: set[tuple[int, int, int, int, str]] = set()
+        for box, tag in zip(row["bboxes"], row["bio_tags"], strict=True):
+            tag_s = str(tag)
+            ent = tag_s[2:] if tag_s.startswith(("B-", "I-")) else "O"
+            key = (int(box[0]), int(box[1]), int(box[2]), int(box[3]), ent)
+            if key in seen_boxes:
+                continue
+            seen_boxes.add(key)
+
+            x0 = int(round(box[0] * w / 1000.0))
+            y0 = int(round(box[1] * h / 1000.0))
+            x1 = int(round(box[2] * w / 1000.0))
+            y1 = int(round(box[3] * h / 1000.0))
+            color = "#888888" if ent == "O" else color_map.get(ent, "#FF0000")
+            width_px = 1 if ent == "O" else 3
+            draw.rectangle([x0, y0, x1, y1], outline=color, width=width_px)
+            if ent != "O":
+                draw.text((x0 + 2, max(0, y0 - 11)), ent, fill=color)
+
+        out_path = resolved_out / f"{split_name}_{row['sample_id']}.png"
+        canvas.save(out_path)
+        saved_paths.append(out_path)
+
+    logger.info("Saved %d WildReceipt audit overlay PNGs to %s", len(saved_paths), resolved_out)
+    return saved_paths

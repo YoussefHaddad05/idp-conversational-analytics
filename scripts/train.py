@@ -1,7 +1,7 @@
 """Unified CLI entrypoint for training and evaluating sequence-labeling models.
 
 Usage:
-    python scripts/train.py --model bilstm_crf --config configs/models/bilstm_crf.yaml --split inter
+    python scripts/train.py --model bilstm_crf --config configs/models/bilstm_crf.yaml --split official
     python scripts/train.py --model bigru_crf --smoke-test --max-epochs 2
 """
 
@@ -362,8 +362,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--split",
         default=None,
-        choices=["inter", "intra"],
-        help="Override split protocol (`inter` or `intra`).",
+        choices=["official"],
+        help="Override split protocol (`official`).",
     )
     parser.add_argument(
         "--output-dir",
@@ -396,7 +396,7 @@ def main() -> None:
 
     config_path = args.config or DEFAULT_CONFIGS[args.model]
     cfg = load_yaml(config_path)
-    split_mode = args.split or str(cfg.get("training", {}).get("split_mode", "inter"))
+    split_mode = args.split or str(cfg.get("training", {}).get("split_mode", "official"))
 
     runner = MODEL_REGISTRY[args.model]
     logger.info("Starting training run: model=%s | split=%s | smoke=%s", args.model, split_mode, args.smoke_test)

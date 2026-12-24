@@ -80,24 +80,24 @@ class BaseConfig(BaseModel):
 class DatasetSourceConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    hf_repo: str = "mathieu1256/FATURA2-invoices"
-    hf_train_split: str = "train"
-    hf_test_split: str = "test"
-    total_samples: int = 10000
-    num_templates: int = 50
+    name: str = "wildreceipt"
+    archive_url: str = "https://download.openmmlab.com/mmocr/data/wildreceipt.tar"
+    raw_dir: Path = Path("data/raw/wildreceipt")
+    train_file: str = "train.txt"
+    test_file: str = "test.txt"
+    class_list_file: str = "class_list.txt"
 
 
 class SplitsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    intra_path: Path = Path("data/splits/splits_intra.json")
-    inter_path: Path = Path("data/splits/splits_inter.json")
-    train_size: int = 7200
-    val_size: int = 1400
-    test_size: int = 1400
-    inter_val_templates: int = 7
-    inter_test_templates: int = 8
+    splits_path: Path = Path("data/processed/splits_wildreceipt.json")
+    split_mode: str = "official"
+    val_ratio: float = 0.2
     seed: int = 42
+    stratify_entities: list[str] = Field(
+        default_factory=lambda: ["TIPS", "PROD_QUANTITY", "TEL", "SUBTOTAL"]
+    )
 
 
 class ReadingOrderConfig(BaseModel):
@@ -109,32 +109,43 @@ class ReadingOrderConfig(BaseModel):
 class PreprocessingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    placeholder_tokens: list[str] = Field(default_factory=lambda: ["table", "logo"])
-    placeholder_tag_ids: list[int] = Field(default_factory=lambda: [10, 11])
+    drop_tokens: list[str] = Field(default_factory=lambda: ["", "*"])
+    drop_tag_ids: list[int] = Field(default_factory=lambda: [0])
     filter_placeholders: bool = True
     raw_bbox_space: str = "pixel"
-    default_image_width: int = 595
-    default_image_height: int = 841
     bbox_scale: int = 1000
     reading_order: ReadingOrderConfig = Field(default_factory=ReadingOrderConfig)
     bio_format: bool = True
     o_tag: str = "O"
-    o_tag_id: int = 13
+    o_tag_id: int = 25
     raw_tag_to_entity: dict[int, str] = Field(
         default_factory=lambda: {
-            0: "SELLER_SITE",
-            1: "TOTAL",
-            2: "TOTAL_WORDS",
-            3: "INVOICE_DATE",
-            4: "DUE_DATE",
-            5: "BUYER",
-            6: "SELLER_NAME",
-            8: "BILL_TO",
-            9: "SHIP_TO",
-            10: "TABLE",
-            11: "LOGO",
-            12: "INVOICE_NUMBER",
-            13: "O",
+            0: "O",
+            1: "STORE_NAME",
+            2: "O",
+            3: "STORE_ADDR",
+            4: "O",
+            5: "TEL",
+            6: "O",
+            7: "DATE",
+            8: "O",
+            9: "TIME",
+            10: "O",
+            11: "PROD_ITEM",
+            12: "O",
+            13: "PROD_QUANTITY",
+            14: "O",
+            15: "PROD_PRICE",
+            16: "O",
+            17: "SUBTOTAL",
+            18: "O",
+            19: "TAX",
+            20: "O",
+            21: "TIPS",
+            22: "O",
+            23: "TOTAL",
+            24: "O",
+            25: "O",
         }
     )
 
@@ -142,12 +153,12 @@ class PreprocessingConfig(BaseModel):
 class DatasetOutputsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    processed_all: Path = Path("data/processed/fatura2_all.parquet")
+    processed_all: Path = Path("data/processed/wildreceipt_all.parquet")
     processed_train: Path = Path("data/processed/train.parquet")
     processed_val: Path = Path("data/processed/val.parquet")
     processed_test: Path = Path("data/processed/test.parquet")
     labels_path: Path = Path("configs/labels.json")
-    audit_path: Path = Path("reports/fatura2_eda_audit.json")
+    audit_path: Path = Path("reports/wildreceipt_eda_audit.json")
 
 
 class DatasetConfig(BaseModel):

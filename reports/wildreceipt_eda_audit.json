@@ -1,0 +1,175 @@
+{
+  "dataset": "wildreceipt",
+  "archive_url": "https://download.openmmlab.com/mmocr/data/wildreceipt.tar",
+  "label_schema": {
+    "num_labels": 25,
+    "entity_types": [
+      "STORE_NAME",
+      "STORE_ADDR",
+      "TEL",
+      "DATE",
+      "TIME",
+      "PROD_ITEM",
+      "PROD_QUANTITY",
+      "PROD_PRICE",
+      "SUBTOTAL",
+      "TAX",
+      "TIPS",
+      "TOTAL"
+    ],
+    "o_tag": "O",
+    "values_only": true
+  },
+  "split_protocol": "wildreceipt_official",
+  "split_counts": {
+    "train": 1014,
+    "val": 253,
+    "test": 472,
+    "total": 1739
+  },
+  "overlap_audit": {
+    "train_val_overlap": 0,
+    "train_test_overlap": 0,
+    "val_test_overlap": 0
+  },
+  "splits": {
+    "train": {
+      "num_docs": 1014,
+      "total_tokens": 40033,
+      "token_length_stats": {
+        "min": 8,
+        "mean": 39.48,
+        "p50": 35,
+        "p90": 58,
+        "p95": 71,
+        "p99": 128,
+        "max": 229,
+        "docs_over_512": 0
+      },
+      "invalid_bio_docs": 0,
+      "invalid_bboxes": 0,
+      "length_mismatches": 0,
+      "entity_spans": {
+        "STORE_NAME": 815,
+        "STORE_ADDR": 1266,
+        "TEL": 601,
+        "DATE": 958,
+        "TIME": 869,
+        "PROD_ITEM": 4995,
+        "PROD_QUANTITY": 2947,
+        "PROD_PRICE": 4930,
+        "SUBTOTAL": 771,
+        "TAX": 823,
+        "TIPS": 105,
+        "TOTAL": 1205
+      },
+      "entity_docs": {
+        "STORE_NAME": 653,
+        "STORE_ADDR": 660,
+        "TEL": 582,
+        "DATE": 854,
+        "TIME": 822,
+        "PROD_ITEM": 930,
+        "PROD_QUANTITY": 692,
+        "PROD_PRICE": 935,
+        "SUBTOTAL": 710,
+        "TAX": 679,
+        "TIPS": 55,
+        "TOTAL": 888
+      }
+    },
+    "val": {
+      "num_docs": 253,
+      "total_tokens": 9503,
+      "token_length_stats": {
+        "min": 12,
+        "mean": 37.56,
+        "p50": 35,
+        "p90": 55,
+        "p95": 65,
+        "p99": 98,
+        "max": 170,
+        "docs_over_512": 0
+      },
+      "invalid_bio_docs": 0,
+      "invalid_bboxes": 0,
+      "length_mismatches": 0,
+      "entity_spans": {
+        "STORE_NAME": 232,
+        "STORE_ADDR": 331,
+        "TEL": 142,
+        "DATE": 246,
+        "TIME": 217,
+        "PROD_ITEM": 1146,
+        "PROD_QUANTITY": 729,
+        "PROD_PRICE": 1087,
+        "SUBTOTAL": 195,
+        "TAX": 207,
+        "TIPS": 31,
+        "TOTAL": 318
+      },
+      "entity_docs": {
+        "STORE_NAME": 183,
+        "STORE_ADDR": 167,
+        "TEL": 142,
+        "DATE": 218,
+        "TIME": 208,
+        "PROD_ITEM": 227,
+        "PROD_QUANTITY": 171,
+        "PROD_PRICE": 235,
+        "SUBTOTAL": 183,
+        "TAX": 174,
+        "TIPS": 14,
+        "TOTAL": 230
+      }
+    },
+    "test": {
+      "num_docs": 472,
+      "total_tokens": 18278,
+      "token_length_stats": {
+        "min": 12,
+        "mean": 38.72,
+        "p50": 35,
+        "p90": 57,
+        "p95": 69,
+        "p99": 96,
+        "max": 196,
+        "docs_over_512": 0
+      },
+      "invalid_bio_docs": 0,
+      "invalid_bboxes": 0,
+      "length_mismatches": 0,
+      "entity_spans": {
+        "STORE_NAME": 591,
+        "STORE_ADDR": 701,
+        "TEL": 300,
+        "DATE": 441,
+        "TIME": 414,
+        "PROD_ITEM": 2371,
+        "PROD_QUANTITY": 1505,
+        "PROD_PRICE": 2263,
+        "SUBTOTAL": 369,
+        "TAX": 365,
+        "TIPS": 29,
+        "TOTAL": 575
+      },
+      "entity_docs": {
+        "STORE_NAME": 472,
+        "STORE_ADDR": 366,
+        "TEL": 296,
+        "DATE": 398,
+        "TIME": 387,
+        "PROD_ITEM": 446,
+        "PROD_QUANTITY": 331,
+        "PROD_PRICE": 446,
+        "SUBTOTAL": 343,
+        "TAX": 318,
+        "TIPS": 21,
+        "TOTAL": 422
+      }
+    }
+  },
+  "max_tokens_overall": 229,
+  "total_invalid_bio_docs": 0,
+  "total_invalid_bboxes": 0
+}
