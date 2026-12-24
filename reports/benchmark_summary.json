@@ -15,5 +15,39 @@
     "param_count": 2385884,
     "checkpoint_size_mb": 9.1991,
     "zero_support_entities": ""
+  },
+  {
+    "model_name": "birnn_crf",
+    "split_name": "test",
+    "split_mode": "official",
+    "num_docs": 472,
+    "micro_precision": 0.901324,
+    "micro_recall": 0.912132,
+    "micro_f1": 0.906696,
+    "macro_f1": 0.869388,
+    "support_filtered_macro_f1": 0.869388,
+    "exact_match_doc_accuracy": 0.125,
+    "avg_latency_ms": 14.6218,
+    "p95_latency_ms": 23.1866,
+    "param_count": 1017308,
+    "checkpoint_size_mb": 3.9784,
+    "zero_support_entities": ""
+  },
+  {
+    "model_name": "hmm",
+    "split_name": "test",
+    "split_mode": "official",
+    "num_docs": 472,
+    "micro_precision": 0.806967,
+    "micro_recall": 0.823962,
+    "micro_f1": 0.815376,
+    "macro_f1": 0.745214,
+    "support_filtered_macro_f1": 0.745214,
+    "exact_match_doc_accuracy": 0.040254,
+    "avg_latency_ms": 1.2875,
+    "p95_latency_ms": 2.9282,
+    "param_count": 48764,
+    "checkpoint_size_mb": 0.1896,
+    "zero_support_entities": ""
   }
 ]

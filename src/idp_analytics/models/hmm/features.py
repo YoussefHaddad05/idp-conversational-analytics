@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import re
 
-NUM = "[NUM]"
+NUM = "[NUM]"  # Amounts and percentages: 12.50, $1,250.50, 20%
+INT = "[INT]"  # One or two digits, such as a quantity
+LONG_INT = "[LONG_INT]"  # Three or more digits, such as a postcode or an order number
+QUANTITY = "[QUANTITY]"  # 2x, x2, 2@
+TIME = "[TIME]"
 CURRENCY = "[CURRENCY]"
 DATE = "[DATE]"
 EMAIL = "[EMAIL]"
@@ -18,6 +22,10 @@ OTHER = "[OTHER]"
 
 SHAPES: tuple[str, ...] = (
     NUM,
+    INT,
+    LONG_INT,
+    QUANTITY,
+    TIME,
     CURRENCY,
     DATE,
     EMAIL,
@@ -32,7 +40,9 @@ SHAPES: tuple[str, ...] = (
 
 # Tokens of these shapes are always bucketed, even when frequent. A date or number seen in one
 # field (e.g., DATE vs TIME, or PROD_PRICE vs TOTAL) should not pin a literal surface token.
-VALUE_SHAPES = frozenset({NUM, CURRENCY, DATE, EMAIL, URL, PHONE, MIXED_ALNUM})
+VALUE_SHAPES = frozenset(
+    {NUM, INT, LONG_INT, QUANTITY, TIME, CURRENCY, DATE, EMAIL, URL, PHONE, MIXED_ALNUM}
+)
 
 _CURRENCY_SYMBOLS = "$€£¥"
 _CURRENCY_CODES = frozenset(
@@ -46,6 +56,9 @@ _DATE_RE = re.compile(
     r"|\d{4}([-/.])\d{1,2}\4\d{1,2}"  # 2002-01-23
 )
 _NUM_RE = re.compile(rf"[-+]?[{_CURRENCY_SYMBOLS}]?\d+([.,]\d+)*[%{_CURRENCY_SYMBOLS}]?")
+_AMOUNT_RE = re.compile(rf".*([.,]\d{{1,2}}|%|[{_CURRENCY_SYMBOLS}].*)[{_CURRENCY_SYMBOLS}]?")
+_QUANTITY_RE = re.compile(r"\d{1,3}[x×@]|[x×@]\d{1,3}", re.IGNORECASE)
+_TIME_RE = re.compile(r"\d{1,2}:\d{2}(:\d{2})?([ap]\.?m?\.?)?", re.IGNORECASE)
 _PHONE_RE = re.compile(r"[+(]?\d[\d()+.\-]*(x\d+)?")
 
 
@@ -55,6 +68,13 @@ def _is_phone(token: str) -> bool:
     # Receipt codes/IDs can look like "2970-559", so short digit groups are not phones.
     min_digits = 7 if token[0] in "+(" else 9
     return sum(ch.isdigit() for ch in token) >= min_digits
+
+
+def _number_shape(number: str) -> str:
+    """Tell amounts (12.50, $5) from short whole numbers (2) and long ones (90210)."""
+    if _AMOUNT_RE.fullmatch(number):
+        return NUM
+    return INT if sum(ch.isdigit() for ch in number) <= 2 else LONG_INT
 
 
 def token_shape(token: str) -> str:
@@ -72,8 +92,12 @@ def token_shape(token: str) -> str:
     if any(ch.isdigit() for ch in core):
         if _DATE_RE.fullmatch(core):
             return DATE
+        if _TIME_RE.fullmatch(core):
+            return TIME
+        if _QUANTITY_RE.fullmatch(core):
+            return QUANTITY
         if _NUM_RE.fullmatch(core):
-            return NUM
+            return _number_shape(core)
         if _is_phone(core):
             return PHONE
         return MIXED_ALNUM

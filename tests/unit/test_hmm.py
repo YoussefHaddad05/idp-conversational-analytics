@@ -17,7 +17,7 @@ from idp_analytics.models.hmm.model import HMMConfig, HMMTagger
 from tests.unit.synthetic_invoices import make_invoices
 
 LABELS = load_labels_json()["labels"]
-SMALL_DATA = HMMConfig(min_count=2)  # The default suits 7,200 invoices, not a few hundred
+SMALL_DATA = HMMConfig(min_count=2)
 
 
 @pytest.fixture(scope="module")
@@ -32,6 +32,13 @@ def fitted() -> HMMTagger:
         ("828.69", "[NUM]"),
         ("$1,250.50", "[NUM]"),
         ("20%", "[NUM]"),
+        ("$5", "[NUM]"),
+        ("2", "[INT]"),
+        ("90210", "[LONG_INT]"),
+        ("1,234", "[LONG_INT]"),
+        ("2x", "[QUANTITY]"),
+        ("9:05PM", "[TIME]"),
+        ("21:37:04", "[TIME]"),
         ("EUR", "[CURRENCY]"),
         ("$", "[CURRENCY]"),
         ("23-Jan-2002", "[DATE]"),
@@ -59,24 +66,24 @@ def test_token_shape(token: str, shape: str) -> None:
 
 @pytest.mark.unit
 def test_viterbi_matches_brute_force() -> None:
-    # Checked over a 7-label model so that every possible path can be scored (7^5 = 16,807).
+    # Checked over a 7-label model (10 states) so that every path can be scored (10^4 = 10,000).
     labels = LABELS[:7]
     tagger = HMMTagger(labels, HMMConfig(min_count=1))
     rng = random.Random(0)
     words = ["total", "in", "words", "Acme", "12.50", "EUR"]
     docs, tags = [], []
     for _ in range(30):
-        entities = [rng.randrange(4) for _ in range(5)]
+        entities = [rng.randrange(4) for _ in range(4)]
         path = [
             "O" if e == 0 else labels[2 * e if i and entities[i - 1] == e else 2 * e - 1]
             for i, e in enumerate(entities)
         ]
-        docs.append(rng.choices(words, k=5))
+        docs.append(rng.choices(words, k=4))
         tags.append(path)
     tagger.fit(docs, tags)
 
     for _ in range(5):
-        obs = tagger._encode(rng.choices(words, k=5))
+        obs = tagger._encode(rng.choices(words, k=4))
 
         def log_prob(path: tuple[int, ...], obs: list[int] = obs) -> float:
             score = tagger._log_start[path[0]] + tagger._log_emissions[path[0], obs[0]]
@@ -85,7 +92,8 @@ def test_viterbi_matches_brute_force() -> None:
                 score += tagger._log_emissions[path[t], obs[t]]
             return score
 
-        best = max(log_prob(path) for path in itertools.product(range(7), repeat=5))
+        n_states = len(tagger.states)
+        best = max(log_prob(path) for path in itertools.product(range(n_states), repeat=4))
         assert log_prob(tuple(tagger._viterbi(obs))) == pytest.approx(best)
 
 
@@ -102,6 +110,18 @@ def test_tags_unseen_values_and_vendors(fitted: HMMTagger) -> None:
     # Dates, amounts, invoice numbers, and seller names here were never seen in training.
     tokens, tags = make_invoices(50, seed=2)
     assert fitted.predict(tokens) == tags
+
+
+@pytest.mark.unit
+def test_word_before_a_number_decides_its_field() -> None:
+    docs = [["Tax", "1.00", "Total", "11.00"], ["Total", "9.00", "Tax", "0.80"]] * 5
+    tags = [["O", "B-TAX", "O", "B-TOTAL"], ["O", "B-TOTAL", "O", "B-TAX"]] * 5
+    new_docs = [["Total", "7.25"], ["Tax", "0.31"]]
+    assert HMMTagger(LABELS).fit(docs, tags).predict(new_docs) == [["O", "B-TOTAL"], ["O", "B-TAX"]]
+
+    # Without the O> states, both keywords are the same O, so both numbers get the same field.
+    plain = HMMTagger(LABELS, HMMConfig(context_words=0)).fit(docs, tags).predict(new_docs)
+    assert plain[0] == plain[1]
 
 
 @pytest.mark.unit

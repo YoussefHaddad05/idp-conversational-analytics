@@ -1,0 +1,96 @@
+{
+  "model_name": "birnn_crf",
+  "split_name": "test",
+  "split_mode": "official",
+  "num_docs": 472,
+  "micro_precision": 0.901324,
+  "micro_recall": 0.912132,
+  "micro_f1": 0.906696,
+  "macro_f1": 0.869388,
+  "support_filtered_macro_f1": 0.869388,
+  "zero_support_entities": [],
+  "exact_match_doc_accuracy": 0.125,
+  "avg_latency_ms": 14.6218,
+  "p95_latency_ms": 23.1866,
+  "param_count": 1017308,
+  "checkpoint_size_mb": 3.9784,
+  "per_entity": {
+    "STORE_NAME": {
+      "precision": 0.869159,
+      "recall": 0.786802,
+      "f1": 0.825933,
+      "support": 591
+    },
+    "STORE_ADDR": {
+      "precision": 0.828457,
+      "recall": 0.88873,
+      "f1": 0.857536,
+      "support": 701
+    },
+    "TEL": {
+      "precision": 0.918301,
+      "recall": 0.936667,
+      "f1": 0.927393,
+      "support": 300
+    },
+    "DATE": {
+      "precision": 0.97669,
+      "recall": 0.950113,
+      "f1": 0.963218,
+      "support": 441
+    },
+    "TIME": {
+      "precision": 0.909091,
+      "recall": 0.942029,
+      "f1": 0.925267,
+      "support": 414
+    },
+    "PROD_ITEM": {
+      "precision": 0.922254,
+      "recall": 0.945593,
+      "f1": 0.933778,
+      "support": 2371
+    },
+    "PROD_QUANTITY": {
+      "precision": 0.946809,
+      "recall": 0.946179,
+      "f1": 0.946494,
+      "support": 1505
+    },
+    "PROD_PRICE": {
+      "precision": 0.91649,
+      "recall": 0.955369,
+      "f1": 0.935526,
+      "support": 2263
+    },
+    "SUBTOTAL": {
+      "precision": 0.838235,
+      "recall": 0.772358,
+      "f1": 0.803949,
+      "support": 369
+    },
+    "TAX": {
+      "precision": 0.813158,
+      "recall": 0.846575,
+      "f1": 0.82953,
+      "support": 365
+    },
+    "TIPS": {
+      "precision": 0.791667,
+      "recall": 0.655172,
+      "f1": 0.716981,
+      "support": 29
+    },
+    "TOTAL": {
+      "precision": 0.781588,
+      "recall": 0.753043,
+      "f1": 0.76705,
+      "support": 575
+    }
+  },
+  "metadata": {
+    "best_epoch": 26,
+    "best_val_support_filtered_macro_f1": 0.883644,
+    "checkpoint_path": "/kaggle/working/idp-conversational-analytics/checkpoints/birnn_crf/best_model.pt"
+  }
+}
