@@ -4,7 +4,10 @@ Hidden states are the frozen BIO labels and observations are word tokens. All th
 distributions (start, transition, emission) are relative frequencies counted on the training
 split with Lidstone smoothing, so fitting is a single pass with no gradient steps.
 
-Two structural rules are built in:
+Three structural rules are built in:
+- The plain ``O`` label forgets which word it was, so the model could not tell the number after
+  "Total" from the number after "Tax". The ``O`` words just before a field therefore get a state
+  of their own, such as ``O>TOTAL``. They are turned back into ``O`` in the predictions.
 - Transitions that break BIO (such as ``O -> I-TOTAL``) have zero probability, so every
   predicted sequence is valid strict BIO.
 - Labels that never occur in training are never predicted. Smoothing alone would give them a
@@ -27,6 +30,7 @@ from idp_analytics.models.base import BaseSequenceTagger
 from idp_analytics.models.hmm.features import SHAPES, VALUE_SHAPES, token_shape
 
 MODEL_FILENAME = "hmm.json"
+CONTEXT_PREFIX = "O>"
 
 
 class HMMConfig(BaseModel):
@@ -36,6 +40,7 @@ class HMMConfig(BaseModel):
 
     min_count: int = Field(default=2, ge=1)
     lowercase: bool = True
+    context_words: int = Field(default=3, ge=0)
     transition_alpha: float = Field(default=1.0, gt=0)
     emission_alpha: float = Field(default=0.01, gt=0)
 
@@ -57,7 +62,10 @@ class HMMTagger(BaseSequenceTagger):
     def __init__(self, labels: Sequence[str], config: HMMConfig | None = None) -> None:
         self.labels = list(labels)
         self.config = config or HMMConfig()
-        self._label2id = {label: idx for idx, label in enumerate(self.labels)}
+        fields = [label[2:] for label in self.labels if label.startswith("B-")]
+        context = [CONTEXT_PREFIX + field for field in fields] if self.config.context_words else []
+        self.states = [*self.labels, *context]
+        self._state2id = {state: idx for idx, state in enumerate(self.states)}
         self._valid_start, self._valid_transitions = self._bio_masks()
         self._vocab: dict[str, int] | None = None
 
@@ -68,8 +76,9 @@ class HMMTagger(BaseSequenceTagger):
     ) -> HMMTagger:
         """Estimate all probabilities from training documents and their BIO tags."""
         documents = [[str(tok) for tok in tokens] for tokens in tokens_list]
-        paths = [[self._label2id[str(tag)] for tag in tags] for tags in tags_list]
+        paths = [[self._state2id[str(tag)] for tag in tags] for tags in tags_list]
         self._check_training_data(documents, paths)
+        paths = [self._add_context(path) for path in paths]
 
         word_counts = Counter(
             self._word(tok)
@@ -80,10 +89,10 @@ class HMMTagger(BaseSequenceTagger):
         words = sorted(w for w, count in word_counts.items() if count >= self.config.min_count)
         self._vocab = {symbol: idx for idx, symbol in enumerate([*SHAPES, *words])}
 
-        n_labels = len(self.labels)
-        self._start_counts = np.zeros(n_labels, dtype=np.int64)
-        self._transition_counts = np.zeros((n_labels, n_labels), dtype=np.int64)
-        self._emission_counts = np.zeros((n_labels, len(self._vocab)), dtype=np.int64)
+        n_states = len(self.states)
+        self._start_counts = np.zeros(n_states, dtype=np.int64)
+        self._transition_counts = np.zeros((n_states, n_states), dtype=np.int64)
+        self._emission_counts = np.zeros((n_states, len(self._vocab)), dtype=np.int64)
         for tokens, path in zip(documents, paths, strict=True):
             if not tokens:
                 continue
@@ -97,8 +106,12 @@ class HMMTagger(BaseSequenceTagger):
     def predict(self, tokens_list: Iterable[Sequence[str]], **_: Any) -> list[list[str]]:
         """Return the most probable BIO tag sequence for each document."""
         self._require_fitted()
+        n_labels = len(self.labels)
         return [
-            [self.labels[state] for state in self._viterbi(self._encode(tokens))]
+            [
+                self.labels[state] if state < n_labels else "O"
+                for state in self._viterbi(self._encode(tokens))
+            ]
             for tokens in tokens_list
         ]
 
@@ -143,15 +156,28 @@ class HMMTagger(BaseSequenceTagger):
         return int(sum(np.isfinite(table).sum() for table in tables))
 
     def _bio_masks(self) -> tuple[np.ndarray, np.ndarray]:
-        """Boolean masks of the labels that may start a document and may follow each other."""
-        valid_start = np.array([not label.startswith("I-") for label in self.labels])
-        valid_transitions = np.tile(valid_start, (len(self.labels), 1))
-        for nxt, label in enumerate(self.labels):
-            if label.startswith("I-"):
-                entity = label[2:]
-                for prev, prev_label in enumerate(self.labels):
-                    valid_transitions[prev, nxt] = prev_label in (f"B-{entity}", f"I-{entity}")
+        """Boolean masks of the states that may start a document and may follow each other."""
+        valid_start = np.array([not state.startswith("I-") for state in self.states])
+        valid_transitions = np.tile(valid_start, (len(self.states), 1))
+        for nxt, state in enumerate(self.states):
+            if state.startswith("I-"):
+                entity = state[2:]
+                for prev, prev_state in enumerate(self.states):
+                    valid_transitions[prev, nxt] = prev_state in (f"B-{entity}", f"I-{entity}")
         return valid_start, valid_transitions
+
+    def _add_context(self, path: list[int]) -> list[int]:
+        """Move up to `context_words` O words before each field into that field's O> state."""
+        with_context = list(path)
+        for start, state in enumerate(path):
+            if not self.states[state].startswith("B-"):
+                continue
+            field = self.states[state][2:]
+            for idx in range(start - 1, max(start - 1 - self.config.context_words, -1), -1):
+                if self.states[path[idx]] != "O":
+                    break
+                with_context[idx] = self._state2id[CONTEXT_PREFIX + field]
+        return with_context
 
     def _check_training_data(self, documents: list[list[str]], paths: list[list[int]]) -> None:
         if len(documents) != len(paths):
@@ -193,12 +219,12 @@ class HMMTagger(BaseSequenceTagger):
         )
 
     def _viterbi(self, observations: list[int]) -> list[int]:
-        """Find the highest-probability label path in log space."""
+        """Find the highest-probability state path in log space."""
         if not observations:
             return []
-        n_steps, n_labels = len(observations), len(self.labels)
+        n_steps, n_states = len(observations), len(self.states)
         emissions = self._log_emissions[:, observations]
-        back = np.zeros((n_steps, n_labels), dtype=np.int64)
+        back = np.zeros((n_steps, n_states), dtype=np.int64)
         score = self._log_start + emissions[:, 0]
         for t in range(1, n_steps):
             candidates = score[:, None] + self._log_transitions

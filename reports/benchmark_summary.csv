@@ -1,3 +1,4 @@
 model_name,split_name,split_mode,num_docs,micro_precision,micro_recall,micro_f1,macro_f1,support_filtered_macro_f1,exact_match_doc_accuracy,avg_latency_ms,p95_latency_ms,param_count,checkpoint_size_mb,zero_support_entities
 bilstm_crf,test,official,472,0.915661,0.917876,0.916767,0.880164,0.880164,0.152542,13.8817,23.1567,2385884,9.1991,
 birnn_crf,test,official,472,0.901324,0.912132,0.906696,0.869388,0.869388,0.125,14.6218,23.1866,1017308,3.9784,
+hmm,test,official,472,0.806967,0.823962,0.815376,0.745214,0.745214,0.040254,1.2875,2.9282,48764,0.1896,

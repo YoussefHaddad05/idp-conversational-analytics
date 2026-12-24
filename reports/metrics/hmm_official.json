@@ -1,0 +1,100 @@
+{
+  "model_name": "hmm",
+  "split_name": "test",
+  "split_mode": "official",
+  "num_docs": 472,
+  "micro_precision": 0.806967,
+  "micro_recall": 0.823962,
+  "micro_f1": 0.815376,
+  "macro_f1": 0.745214,
+  "support_filtered_macro_f1": 0.745214,
+  "zero_support_entities": [],
+  "exact_match_doc_accuracy": 0.040254,
+  "avg_latency_ms": 1.2875,
+  "p95_latency_ms": 2.9282,
+  "param_count": 48764,
+  "checkpoint_size_mb": 0.1896,
+  "per_entity": {
+    "STORE_NAME": {
+      "precision": 0.833656,
+      "recall": 0.729272,
+      "f1": 0.777978,
+      "support": 591
+    },
+    "STORE_ADDR": {
+      "precision": 0.551628,
+      "recall": 0.845934,
+      "f1": 0.667793,
+      "support": 701
+    },
+    "TEL": {
+      "precision": 0.891986,
+      "recall": 0.853333,
+      "f1": 0.872232,
+      "support": 300
+    },
+    "DATE": {
+      "precision": 0.921875,
+      "recall": 0.936508,
+      "f1": 0.929134,
+      "support": 441
+    },
+    "TIME": {
+      "precision": 0.93154,
+      "recall": 0.92029,
+      "f1": 0.925881,
+      "support": 414
+    },
+    "PROD_ITEM": {
+      "precision": 0.83767,
+      "recall": 0.855335,
+      "f1": 0.846411,
+      "support": 2371
+    },
+    "PROD_QUANTITY": {
+      "precision": 0.905842,
+      "recall": 0.875748,
+      "f1": 0.890541,
+      "support": 1505
+    },
+    "PROD_PRICE": {
+      "precision": 0.854962,
+      "recall": 0.841361,
+      "f1": 0.848107,
+      "support": 2263
+    },
+    "SUBTOTAL": {
+      "precision": 0.681698,
+      "recall": 0.696477,
+      "f1": 0.689008,
+      "support": 369
+    },
+    "TAX": {
+      "precision": 0.60218,
+      "recall": 0.605479,
+      "f1": 0.603825,
+      "support": 365
+    },
+    "TIPS": {
+      "precision": 0.666667,
+      "recall": 0.137931,
+      "f1": 0.228571,
+      "support": 29
+    },
+    "TOTAL": {
+      "precision": 0.681985,
+      "recall": 0.645217,
+      "f1": 0.663092,
+      "support": 575
+    }
+  },
+  "metadata": {
+    "config": {
+      "min_count": 2,
+      "context_words": 3,
+      "lowercase": true,
+      "transition_alpha": 1.0,
+      "emission_alpha": 0.01
+    }
+  }
+}

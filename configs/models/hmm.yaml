@@ -1,10 +1,11 @@
 # =============================================================================
 # HMM Tagger Configuration: first-order supervised HMM with Viterbi decoding
 # =============================================================================
-# Retuned for WildReceipt (~1,014 real receipts) so domain words stay in vocab.
+# Tuned on WildReceipt val (~1,014 real training receipts).
 
 model:
-  min_count: 2           # Tuned on val: about 0.56 micro-F1, against 0.54 with 10
+  min_count: 2
+  context_words: 3       # O words before a field with their own state, so "Total" and "Tax" differ
   lowercase: true        # Merge "TOTAL" and "Total" (shape buckets still use the original case)
   transition_alpha: 1.0  # Lidstone smoothing for start and transition probabilities
   emission_alpha: 0.01   # Lidstone smoothing for emission probabilities
