@@ -2,7 +2,7 @@
 
 Usage:
     python scripts/train.py --model bilstm_crf --config configs/models/bilstm_crf.yaml --split inter
-    python scripts/train.py --model bilstm_crf --smoke-test --max-epochs 2
+    python scripts/train.py --model bigru_crf --smoke-test --max-epochs 2
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import logging
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from idp_analytics.data import (
 )
 from idp_analytics.evaluation.metrics import build_benchmark_summary
 from idp_analytics.models.neural.augmentation import SpanShuffleDataset
+from idp_analytics.models.neural.bigru_crf import BiGRUCRF
 from idp_analytics.models.neural.bilstm_crf import BiLSTMCRF
 from idp_analytics.models.neural.trainer import (
     NeuralSequenceTrainer,
@@ -131,7 +133,8 @@ def _build_neural_loaders(
     return vocab, train_loader, val_loader, test_loader, labels_cfg, tr_labels
 
 
-def train_bilstm_crf(
+def train_recurrent_crf(
+    model_cls: type[BiLSTMCRF] | type[BiGRUCRF],
     cfg: dict[str, Any],
     *,
     split_mode: str,
@@ -142,7 +145,7 @@ def train_bilstm_crf(
     smoke_test: bool,
     device: str,
 ) -> dict[str, Any]:
-    """Train and evaluate BiLSTM-CRF using NeuralSequenceTrainer."""
+    """Train and evaluate a recurrent CRF using NeuralSequenceTrainer."""
     base_cfg = load_base_config()
     ds_cfg = load_dataset_config()
     m_cfg = cfg["model"]
@@ -185,7 +188,7 @@ def train_bilstm_crf(
             max_weight=float(t_cfg.get("max_class_weight", 10.0)),
         )
 
-    model = BiLSTMCRF(
+    model = model_cls(
         vocab_size=vocab.num_words,
         char_vocab_size=vocab.num_chars,
         num_labels=int(labels_cfg["num_labels"]),
@@ -220,7 +223,7 @@ def train_bilstm_crf(
         vocab=vocab,
         label2id=labels_cfg["label2id"],
         id2label=labels_cfg["id2label"],
-        model_name="bilstm_crf",
+        model_name="bigru_crf" if model_cls is BiGRUCRF else "bilstm_crf",
         model_config=model.model_config(),
         split_mode=split_mode,
         lr=float(t_cfg.get("lr", 1e-3)),
@@ -256,10 +259,12 @@ def train_bilstm_crf(
 
 # Teammates can register additional runners (`hmm`, `rnn`, `bigru_crf`, `bert`, `layoutlmv3`) here
 MODEL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
-    "bilstm_crf": train_bilstm_crf,
+    "bilstm_crf": partial(train_recurrent_crf, BiLSTMCRF),
+    "bigru_crf": partial(train_recurrent_crf, BiGRUCRF),
 }
 
 DEFAULT_CONFIGS: dict[str, str] = {
+    "bigru_crf": "configs/models/bigru_crf.yaml",
     "bilstm_crf": "configs/models/bilstm_crf.yaml",
 }
 

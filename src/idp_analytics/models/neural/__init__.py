@@ -1,6 +1,7 @@
 """Shared PyTorch neural sequence labeling components and models."""
 
 from idp_analytics.models.neural.augmentation import SpanShuffleDataset, permute_bio_chunks
+from idp_analytics.models.neural.bigru_crf import BiGRUCRF
 from idp_analytics.models.neural.bilstm_crf import BiLSTMCRF
 from idp_analytics.models.neural.crf import LinearChainCRF, build_iob2_constraint_masks
 from idp_analytics.models.neural.embeddings import (
@@ -20,6 +21,7 @@ from idp_analytics.models.neural.trainer import (
 
 __all__ = [
     "LEXICAL_FEATURE_DIM",
+    "BiGRUCRF",
     "BiLSTMCRF",
     "LinearChainCRF",
     "LockedDropout",

@@ -27,6 +27,7 @@ from idp_analytics.evaluation.metrics import (
 )
 from idp_analytics.models.base import count_parameters
 from idp_analytics.models.neural.augmentation import SpanShuffleDataset, permute_bio_chunks
+from idp_analytics.models.neural.bigru_crf import BiGRUCRF
 from idp_analytics.models.neural.bilstm_crf import BiLSTMCRF
 from idp_analytics.models.neural.crf import LinearChainCRF, build_iob2_constraint_masks
 from idp_analytics.models.neural.embeddings import (
@@ -523,7 +524,8 @@ def test_locked_dropout_timestep_consistency_and_eval_identity() -> None:
 
 
 @pytest.mark.unit
-def test_joint_crf_aux_ce_with_layer_norm_and_locked_dropout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model_cls", [BiLSTMCRF, BiGRUCRF])
+def test_joint_crf_aux_ce_with_layer_norm_and_locked_dropout(tmp_path: Path, model_cls) -> None:
     tokens_list = [["INVOICE", "TOTAL", "828.69", "EUR"]]
     label_ids_list = [[0, 3, 4, 4]]
     vocab = Vocabulary.from_tokens(tokens_list, min_freq=1)
@@ -534,7 +536,7 @@ def test_joint_crf_aux_ce_with_layer_norm_and_locked_dropout(tmp_path: Path) -> 
     label2id = {v: int(k) for k, v in id2label.items()}
     weights = torch.ones(21, dtype=torch.float32) * 1.5
 
-    model = BiLSTMCRF(
+    model = model_cls(
         vocab_size=vocab.num_words,
         char_vocab_size=vocab.num_chars,
         num_labels=21,
@@ -562,13 +564,16 @@ def test_joint_crf_aux_ce_with_layer_norm_and_locked_dropout(tmp_path: Path) -> 
     loss = model.compute_loss(batch)
     assert torch.isfinite(loss)
     loss.backward()
-    assert model.lstm_layer_norm is not None
-    assert model.lstm_layer_norm.weight.grad is not None
+    encoder_name = "gru" if model_cls is BiGRUCRF else "lstm"
+    encoder = model.get_submodule(encoder_name)
+    assert isinstance(encoder, torch.nn.GRU if model_cls is BiGRUCRF else torch.nn.LSTM)
+    assert encoder.bidirectional and encoder.weight_ih_l0_reverse.grad is not None
+    assert model.get_submodule(f"{encoder_name}_layer_norm").weight.grad is not None
     assert model.embedding.layer_norm is not None
     assert model.embedding.layer_norm.weight.grad is not None
 
-    ckpt_path = model.save(tmp_path / "v3_bilstm")
-    loaded = BiLSTMCRF.load(ckpt_path, device="cpu")
+    ckpt_path = model.save(tmp_path / f"bi{encoder_name}_crf")
+    loaded = model_cls.load(ckpt_path, device="cpu")
     assert loaded.use_layer_norm is True
     assert loaded.use_locked_dropout is True
     assert loaded.aux_ce_weight == pytest.approx(0.35)
