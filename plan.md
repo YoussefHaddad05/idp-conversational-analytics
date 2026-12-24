@@ -2,9 +2,12 @@
 
 > ## Team Status & Start Here
 > **Current State (`main`):**
-> - **WildReceipt migration is complete and verified end-to-end:** `1,014` train / `253` val / `472` official test, `25` values-only IOB2 labels, `max_tokens = 229`, `0` invalid BIO docs, and `66` passing unit tests.
+> - **WildReceipt migration is complete and verified end-to-end:** `1,014` train / `253` val / `472` official test, `25` values-only IOB2 labels, `max_tokens = 229`, `0` invalid BIO docs, and `74` passing unit tests.
 > - **Archived FATURA2 benchmark:** Permanently preserved at Git tag **`archive/fatura2-v1`** for comparison in the final report.
-> - **BiLSTM-CRF is trained, tuned, and locked on `main`:** `0.9168` Micro-F1 / `0.8802` Support-Filtered Macro-F1 / `15.25%` Exact Doc Acc / `9.20 MB` checkpoint / `0.00e+00` CPU reload drift, confirming the full pipeline works cleanly.
+> - **3 of 6 models are trained, tuned, and locked on `main`** (verified `0.00e+00` CPU reload drift across all three):
+>   - **HMM (`hmm`):** `0.8154` Micro-F1 / `0.7452` SF-Macro-F1 / `4.03%` Exact Doc Acc (`48,764` params, `1.29 ms/doc`, `0.19 MB`, `context_words=3` lookahead state splitting)
+>   - **BiRNN-CRF (`birnn_crf`):** `0.9067` Micro-F1 / `0.8694` SF-Macro-F1 / `12.50%` Exact Doc Acc (`1.02M` params, `14.62 ms/doc`, `3.98 MB`)
+>   - **BiLSTM-CRF (`bilstm_crf`):** `0.9168` Micro-F1 / `0.8802` SF-Macro-F1 / `15.25%` Exact Doc Acc (`2.39M` params, `13.88 ms/doc`, `9.20 MB`)
 >
 > **Start Working Now:**
 > ```bash
@@ -13,13 +16,14 @@
 > python scripts/prepare_data.py
 > ```
 >
-> **Teammate Readiness:**
+> **Teammate Readiness (3 of 6 Locked; Remaining: `bigru_crf`, `bert`, `layoutlmv3`):**
 > | Owner & Models | Status | Where to Start & Notes |
 > |---|---|---|
-> | **Marwan** (`hmm`, `birnn_crf`) | **100% ready now** | `configs/models/hmm.yaml` (`min_count: 10`), `configs/models/birnn_crf.yaml`, `scripts/train.py`, and `notebooks/02_kaggle_train_seq.ipynb` are live on `main` (`--split official`). |
-> | **Youssef** (`bigru_crf`, `bert`) | **`bigru_crf` 100% ready now; `bert` spec frozen** | Run `bigru_crf` via `configs/models/bigru_crf.yaml`, `scripts/kaggle_bigru.py`, and `notebooks/02_kaggle_train_seq.ipynb`. For `bert`, the subword alignment contract (`first-subword -100`, zero truncation since `max_tokens = 229`) is frozen in Section 4 so `bert.py` can be built immediately; shared `notebooks/03_kaggle_train_tfm.ipynb` will be pushed next alongside `LayoutLMv3`. |
+> | **Marwan** (`hmm`, `birnn_crf`) | **Completed & merged (`PR #5`)** | Both `hmm` (`0.8154 / 0.7452`) and `birnn_crf` (`0.9067 / 0.8694`) are locked on `main` (`artifacts/checkpoints/`, `reports/metrics/`). |
+> | **Youssef** (`bigru_crf`, `bert`) | **`bigru_crf` 100% ready; `bert` spec frozen** | Run `bigru_crf` via `configs/models/bigru_crf.yaml`, `scripts/kaggle_bigru.py`, and `notebooks/02_kaggle_train_seq.ipynb`. For `bert`, first-subword `-100` alignment is frozen in Section 4 (`max_tokens = 229`, zero truncation); shared `notebooks/03_kaggle_train_tfm.ipynb` will be pushed next alongside `LayoutLMv3`. |
+> | **Haddad** (`bilstm_crf`, `layoutlmv3`) | **`bilstm_crf` completed; building `layoutlmv3` next** | `bilstm_crf` (`0.9168 / 0.8802`) is locked on `main`; moving to `LayoutLMv3` + `notebooks/03_kaggle_train_tfm.ipynb` and Phase 4 PostgreSQL next. |
 >
-> **Tuning Tip (`birnn_crf` / `bigru_crf`):** Use the locked `configs/models/bilstm_crf.yaml` (`hidden_dim: 192`, `dropout: 0.35`, `word_dropout: 0.15`, `lr: 0.0015`, `ema_decay: 0.99`, `lowercase_words: true`) as your reference starting point when tuning on `val`.
+> **Tuning Tip (`bigru_crf`):** Use the locked `configs/models/bilstm_crf.yaml` (`hidden_dim: 192`, `dropout: 0.35`, `word_dropout: 0.15`, `lr: 0.0015`, `ema_decay: 0.99`, `lowercase_words: true`) as your reference starting point when tuning on `val`.
 
 You are acting as a Principal ML/NLP Engineer and Full-Stack Data Architect helping build a production-grade, academically rigorous repository from scratch. Follow every architectural requirement, data contract, benchmark guardrail, and repository layout rule defined below.
 
@@ -118,12 +122,12 @@ lvm_train = LayoutLMv3RawDataset(split_name="train", split_mode="official")
 ### Stage 2: NLP Information Extraction & 6-Model Benchmark (`src/idp_analytics/models/`, `src/idp_analytics/evaluation/`)
 All 6 models MUST implement `BaseSequenceTagger` (`fit`, `predict`, `save`, `load` in `src/idp_analytics/models/base.py`), output word-level IOB2 strings, and evaluate strictly on `split_mode="official"` (`472` test receipts) via `evaluate_bio_predictions` + `save_metrics_report` -> `reports/metrics/<model_name>_official.json`, then rebuild `reports/benchmark_summary.{csv,json}` via `build_benchmark_summary()`.
 
-1. **HMM (`hmm`, Owner: Marwan) — `src/idp_analytics/models/hmm/`:**
-   - First-order supervised HMM with Viterbi decoding and OOV lexical shape buckets (`features.py`).
-   - Run locally on CPU via `python scripts/train.py --model hmm --config configs/models/hmm.yaml`.
-   - Starting point in `configs/models/hmm.yaml`: `min_count: 10`, `split_mode: official` (smoke sanity check on WildReceipt achieved `0.6061` Micro-F1 / `0.4527` Support-Filtered Macro-F1—verifying real, non-saturated benchmark difficulty).
-2. **BiRNN-CRF (`birnn_crf`, Owner: Marwan) — `src/idp_analytics/models/neural/rnn.py`:**
-   - Bidirectional Vanilla `tanh` RNN sharing `WordCharEmbedding`, `LinearChainCRF` (strict IOB2 constraints), `LayerNorm`/`LockedDropout`, and `NeuralSequenceTrainer` (`configs/models/birnn_crf.yaml`).
+1. **HMM (`hmm`, Owner: Marwan) — *Completed* (`src/idp_analytics/models/hmm/`):**
+   - First-order supervised HMM with Viterbi decoding, receipt lexical shape buckets (`[NUM]`, `[INT]`, `[LONG_INT]`, `[QUANTITY]`, `[TIME]`, `[DATE]`, `[CURRENCY]`, `[PHONE]`, `[EMAIL]`, `[URL]`, `[MIXED_ALNUM]`), and `context_words=3` lookahead `"O>"` state splitting (`configs/models/hmm.yaml`: `min_count: 2`, `lowercase: true`, `transition_alpha: 1.0`, `emission_alpha: 0.01`).
+   - **Verified WildReceipt `official/test` Result (`reports/metrics/hmm_official.json`):** `Micro-F1: 0.8154`, `Support-Filtered Macro-F1: 0.7452`, `Exact-Match Doc Accuracy: 4.03%`, `48,764` params, `0.19 MB` checkpoint (`artifacts/checkpoints/hmm_best_model.pt`), `1.29 ms/doc` avg latency.
+2. **BiRNN-CRF (`birnn_crf`, Owner: Marwan) — *Completed* (`src/idp_analytics/models/neural/rnn.py`):**
+   - Bidirectional Vanilla `tanh` RNN sharing `WordCharEmbedding`, `LinearChainCRF` (strict IOB2 constraints), `LayerNorm`/`LockedDropout`, and `NeuralSequenceTrainer` (`configs/models/birnn_crf.yaml`: `hidden_dim: 192`, `dropout: 0.35`, `word_dropout: 0.15`, `lr: 0.0015`, `ema_decay: 0.99`, `lowercase_words: true`).
+   - **Verified WildReceipt `official/test` Result (`reports/metrics/birnn_crf_official.json`):** `Micro-F1: 0.9067`, `Support-Filtered Macro-F1: 0.8694`, `Exact-Match Doc Accuracy: 12.50%`, `1,017,308` (`1.02M`) params, `3.98 MB` checkpoint (`artifacts/checkpoints/birnn_crf_best_model.pt`), `14.62 ms/doc` avg latency (`val_sf_macro_f1 = 0.8836` at epoch 26).
 3. **BiLSTM-CRF (`bilstm_crf`, Owner: Haddad) — *Completed* (`src/idp_analytics/models/neural/bilstm_crf.py`):**
    - Shared neural stack (`WordCharEmbedding`, multi-kernel Char-CNN `[2, 3, 4, 5]`, 16 lexical features, `word_dropout=0.15`, `LayerNorm`, `LockedDropout`, strict IOB2 `LinearChainCRF`, joint CRF + aux calibrated CE, `ModelEMA`).
    - Tuned winner config (`configs/models/bilstm_crf.yaml`): `hidden_dim: 192`, `dropout: 0.35`, `word_dropout: 0.15`, `batch_size: 16`, `lr: 0.0015`, `weight_decay: 0.001`, `ema_decay: 0.99`, `max_epochs: 50`, `patience: 10`, `lowercase_words: true`, `span_shuffle_prob: 0.0`.
@@ -190,10 +194,10 @@ idp-conversational-analytics/
 │   ├── dataset.yaml                # Official WildReceipt tar URL, split ratios, 26->25 mapping
 │   ├── labels.json                 # Frozen 25 values-only IOB2 labels (O + 12 entities)
 │   └── models/
-│       ├── hmm.yaml                # min_count: 10, split_mode: official
-│       ├── birnn_crf.yaml          # batch_size: 16, hidden_dim: 128, split_mode: official
+│       ├── hmm.yaml                # Completed & tuned (min_count: 2, context_words: 3, 0.8154 Micro-F1)
+│       ├── birnn_crf.yaml          # Completed & tuned (hidden_dim: 192, lowercase_words: true, 0.9067 Micro-F1)
 │       ├── bilstm_crf.yaml         # Completed & tuned (hidden_dim: 192, lowercase_words: true, 0.9168 Micro-F1)
-│       ├── bigru_crf.yaml          # batch_size: 16, hidden_dim: 128, split_mode: official
+│       ├── bigru_crf.yaml          # Ready for Youssef (batch_size: 16, hidden_dim: 128, split_mode: official)
 │       ├── bert.yaml               # Pending (Phase 3)
 │       └── layoutlmv3.yaml         # Pending (Phase 3)
 ├── data/
@@ -232,7 +236,7 @@ idp-conversational-analytics/
 │   ├── prepare_data.py             # End-to-end WildReceipt download, BIO expansion, splits, Parquets, audit
 │   ├── train.py                    # CLI: hmm | birnn_crf | bilstm_crf | bigru_crf (split: official)
 │   └── kaggle_bigru.py             # Standalone Kaggle/CLI runner for bigru_crf
-├── tests/unit/                     # 66 fast isolated unit tests covering WildReceipt prep, HMM, CRFs, eval
+├── tests/unit/                     # 74 fast isolated unit tests covering WildReceipt prep, HMM, CRFs, eval
 └── reports/
     ├── wildreceipt_eda_audit.json  # Tracked WildReceipt audit [Completed]
     ├── figures/audit_overlays/     # Annotated WildReceipt overlay PNGs [Completed]
@@ -247,14 +251,14 @@ idp-conversational-analytics/
 - [x] **Phase 0 — Repo & Infrastructure Bootstrap:** Repository scaffold, `pyproject.toml`, `docker-compose.yml` (PostgreSQL + `analytics_readonly` + ChromaDB), `scripts/init_postgres.sql`, YAML configs, and Pydantic `schemas.py`.
 - [x] **Phase 1 — WildReceipt Migration, EDA & Frozen Data Contract:** Migrated from synthetic FATURA2 (`archive/fatura2-v1`) to official OpenMMLab WildReceipt (`1,014` train / `253` val / `472` official test, `max_tokens = 229`, `25` values-only IOB2 labels in `configs/labels.json`), `download.py`, `bio_converter.py`, `reading_order.py`, `splitter.py`, `pytorch_dataset.py`, `scripts/prepare_data.py`, `reports/wildreceipt_eda_audit.json`, and visual overlays.
 - [ ] **Phase 2 — Ingestion & OCR Pipeline:** Digital PDF parser + OpenCV preprocessor + PaddleOCR/EasyOCR wrapper returning `DocumentTokens` + reading-order stability tests.
-- [ ] **Phase 3 — 6-Model NLP Benchmark (WildReceipt `official` split):**
+- [ ] **Phase 3 — 6-Model NLP Benchmark (WildReceipt `official` split; 3 of 6 locked on `main`):**
   - [x] Implement shared `BaseSequenceTagger`, `evaluation/metrics.py`, `HMMTagger`, shared neural stack (`embeddings.py`, `crf.py`, `augmentation.py`, `trainer.py`), `BiRNNCRF`, `BiLSTMCRF`, `BiGRUCRF`, `scripts/train.py`, and `notebooks/02_kaggle_train_seq.ipynb`.
-  - [ ] Tune & commit **HMM** (`hmm`) on WildReceipt (`reports/metrics/hmm_official.json` + `<50 MB` checkpoint).
-  - [ ] Train & commit **BiRNN-CRF** (`birnn_crf`) on Kaggle GPU (`reports/metrics/birnn_crf_official.json`).
-  - [x] Train & commit **BiLSTM-CRF** (`bilstm_crf`) on Kaggle GPU (`official/test`: `Micro-F1: 0.9168`, `SF-Macro-F1: 0.8802`, `Exact Doc Acc: 15.25%`, `2,385,884` params, `9.20 MB` `artifacts/checkpoints/bilstm_crf_best_model.pt`, `val_sf_macro_f1 = 0.8889`, `hidden_dim=192`, `lowercase_words=true`, `ema_decay=0.99`).
-  - [ ] Train & commit **BiGRU-CRF** (`bigru_crf`) on Kaggle GPU (`reports/metrics/bigru_crf_official.json`).
-  - [ ] Implement & train **BERT** (`bert`) on Kaggle GPU (`reports/metrics/bert_official.json`, host `> 50 MB` weights externally).
-  - [ ] Implement & train **LayoutLMv3** (`layoutlmv3`) on Kaggle GPU (`reports/metrics/layoutlmv3_official.json`, host `> 50 MB` weights externally).
+  - [x] Tune & commit **HMM** (`hmm`) on WildReceipt (`official/test`: `Micro-F1: 0.8154`, `SF-Macro-F1: 0.7452`, `Exact Doc Acc: 4.03%`, `48,764` params, `1.29 ms/doc`, `0.19 MB` `artifacts/checkpoints/hmm_best_model.pt`, `context_words=3` lookahead state splitting).
+  - [x] Train & commit **BiRNN-CRF** (`birnn_crf`) on Kaggle GPU (`official/test`: `Micro-F1: 0.9067`, `SF-Macro-F1: 0.8694`, `Exact Doc Acc: 12.50%`, `1.02M` (`1,017,308`) params, `14.62 ms/doc`, `3.98 MB` `artifacts/checkpoints/birnn_crf_best_model.pt`).
+  - [x] Train & commit **BiLSTM-CRF** (`bilstm_crf`) on Kaggle GPU (`official/test`: `Micro-F1: 0.9168`, `SF-Macro-F1: 0.8802`, `Exact Doc Acc: 15.25%`, `2.39M` (`2,385,884`) params, `13.88 ms/doc`, `9.20 MB` `artifacts/checkpoints/bilstm_crf_best_model.pt`, `val_sf_macro_f1 = 0.8889`).
+  - [ ] Train & commit **BiGRU-CRF** (`bigru_crf`, Owner: Youssef) on Kaggle GPU (`reports/metrics/bigru_crf_official.json`).
+  - [ ] Implement & train **BERT** (`bert`, Owner: Youssef) on Kaggle GPU (`reports/metrics/bert_official.json`, host `> 50 MB` weights externally).
+  - [ ] Implement & train **LayoutLMv3** (`layoutlmv3`, Owner: Haddad) on Kaggle GPU (`reports/metrics/layoutlmv3_official.json`, host `> 50 MB` weights externally).
   - [ ] Rebuild unified `reports/benchmark_summary.{csv,json}` + run Colab OCR-degradation evaluation (`04_colab_ocr_eval.ipynb`).
 - [ ] **Phase 4 — Normalization & Dual Storage:** Build `normalizer.py` (including geometric item/quantity/price pairing + math discrepancy flags), PostgreSQL ORM/repository, ChromaDB chunker/indexer, and `scripts/seed_local_db.py`.
 - [ ] **Phase 5 — Conversational Analytics Engine:** Implement `llm_client.py`, 3-way `router.py`, `text_to_sql.py`, `rag.py`, `hybrid.py`, `charts.py`, and `summarizer.py`; verify on a 30-query QA suite.
