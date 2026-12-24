@@ -162,7 +162,7 @@ def generate_audit_overlays(
     resolved_out = resolve_path(overlays_dir)
     resolved_out.mkdir(parents=True, exist_ok=True)
 
-    # Clear stale overlays (e.g. from FATURA2) before regenerating
+    # Clear stale overlay PNGs before regenerating
     for old_png in resolved_out.glob("*.png"):
         old_png.unlink()
 

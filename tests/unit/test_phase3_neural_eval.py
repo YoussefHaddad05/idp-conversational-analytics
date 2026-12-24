@@ -45,15 +45,15 @@ from idp_analytics.models.neural.trainer import (
 
 @pytest.mark.unit
 def test_seqeval_metrics_strict_and_support_filtered(tmp_path: Path) -> None:
-    # Doc 1: exact match on TOTAL & INVOICE_DATE
+    # Doc 1: exact match on TOTAL & DATE
     # Doc 2: partial span error on TOTAL -> strict mode penalizes both P and R (0/1 for Doc 2's TOTAL)
-    # SELLER_SITE has 0 ground-truth support
+    # TIPS has 0 ground-truth support
     true_tags = [
-        ["O", "B-TOTAL", "I-TOTAL", "B-INVOICE_DATE"],
+        ["O", "B-TOTAL", "I-TOTAL", "B-DATE"],
         ["B-TOTAL", "I-TOTAL", "O"],
     ]
     pred_tags = [
-        ["O", "B-TOTAL", "I-TOTAL", "B-INVOICE_DATE"],
+        ["O", "B-TOTAL", "I-TOTAL", "B-DATE"],
         ["B-TOTAL", "O", "O"],
     ]
 
@@ -62,28 +62,28 @@ def test_seqeval_metrics_strict_and_support_filtered(tmp_path: Path) -> None:
         pred_tags,
         model_name="dummy_model",
         split_name="test",
-        split_mode="inter",
+        split_mode="official",
         latencies_ms=[1.5, 2.5],
         param_count=1234,
         checkpoint_size_mb=0.5,
-        entity_types=["TOTAL", "INVOICE_DATE", "SELLER_SITE"],
+        entity_types=["TOTAL", "DATE", "TIPS"],
     )
 
-    assert report["zero_support_entities"] == ["SELLER_SITE"]
+    assert report["zero_support_entities"] == ["TIPS"]
     assert report["exact_match_doc_accuracy"] == pytest.approx(0.5)
-    assert report["per_entity"]["INVOICE_DATE"]["f1"] == pytest.approx(1.0)
+    assert report["per_entity"]["DATE"]["f1"] == pytest.approx(1.0)
     # TOTAL: 1 TP (doc 1), 1 FP (doc 2), 1 FN (doc 2) -> P=0.5, R=0.5, F1=0.5
     assert report["per_entity"]["TOTAL"]["f1"] == pytest.approx(0.5)
-    assert report["per_entity"]["SELLER_SITE"]["support"] == 0
+    assert report["per_entity"]["TIPS"]["support"] == 0
 
-    # support_filtered_macro_f1 averages only TOTAL (0.5) and INVOICE_DATE (1.0) -> 0.75
+    # support_filtered_macro_f1 averages only TOTAL (0.5) and DATE (1.0) -> 0.75
     assert report["support_filtered_macro_f1"] == pytest.approx(0.75)
-    # macro_f1 includes SELLER_SITE (0.0) -> (0.5 + 1.0 + 0.0) / 3 = 0.5
+    # macro_f1 includes TIPS (0.0) -> (0.5 + 1.0 + 0.0) / 3 = 0.5
     assert report["macro_f1"] == pytest.approx(0.5)
     assert report["avg_latency_ms"] == pytest.approx(2.0)
 
     metrics_dir = tmp_path / "metrics"
-    save_metrics_report(report, metrics_dir / "dummy_model_inter.json")
+    save_metrics_report(report, metrics_dir / "dummy_model_official.json")
     df = build_benchmark_summary(
         metrics_dir=metrics_dir,
         out_csv=tmp_path / "benchmark_summary.csv",
@@ -171,7 +171,7 @@ def test_bilstm_crf_forward_backward_decode_and_ce_ablation() -> None:
     model = BiLSTMCRF(
         vocab_size=vocab.num_words,
         char_vocab_size=vocab.num_chars,
-        num_labels=21,
+        num_labels=25,
         word_emb_dim=16,
         char_emb_dim=8,
         char_num_filters=8,
@@ -204,7 +204,7 @@ def test_bilstm_crf_forward_backward_decode_and_ce_ablation() -> None:
     ce_model = BiLSTMCRF(
         vocab_size=vocab.num_words,
         char_vocab_size=vocab.num_chars,
-        num_labels=21,
+        num_labels=25,
         word_emb_dim=16,
         char_emb_dim=8,
         char_num_filters=8,
@@ -222,11 +222,11 @@ def test_bilstm_crf_forward_backward_decode_and_ce_ablation() -> None:
 @pytest.mark.unit
 def test_bilstm_crf_class_weights_save_and_reload(tmp_path: Path) -> None:
     vocab = Vocabulary.from_tokens([["TOTAL", "828.69", "EUR"]], min_freq=1)
-    weights = torch.ones(21, dtype=torch.float32) * 2.5
+    weights = torch.ones(25, dtype=torch.float32) * 2.5
     model = BiLSTMCRF(
         vocab_size=vocab.num_words,
         char_vocab_size=vocab.num_chars,
-        num_labels=21,
+        num_labels=25,
         word_emb_dim=16,
         char_emb_dim=8,
         char_num_filters=8,
@@ -237,7 +237,7 @@ def test_bilstm_crf_class_weights_save_and_reload(tmp_path: Path) -> None:
         use_crf=False,
         class_weights=weights,
     )
-    id2label = {str(i): "O" if i == 0 else f"B-ENT_{i}" for i in range(21)}
+    id2label = {str(i): "O" if i == 0 else f"B-ENT_{i}" for i in range(25)}
     label2id = {v: int(k) for k, v in id2label.items()}
     model.attach_artifacts(vocab=vocab, label2id=label2id, id2label=id2label)
 
@@ -303,19 +303,19 @@ def test_train_cli_bilstm_crf_smoke_test(tmp_path: Path) -> None:
 def test_crf_iob2_constraints_block_illegal_transitions() -> None:
     id2label = {
         0: "O",
-        1: "B-BILL_TO",
-        2: "I-BILL_TO",
-        3: "B-BUYER",
-        4: "I-BUYER",
-        5: "B-INVOICE_NUMBER",
-        6: "I-INVOICE_NUMBER",
+        1: "B-PROD_ITEM",
+        2: "I-PROD_ITEM",
+        3: "B-SUBTOTAL",
+        4: "I-SUBTOTAL",
+        5: "B-TOTAL",
+        6: "I-TOTAL",
     }
     allowed_start, allowed_trans = build_iob2_constraint_masks(id2label)
     assert allowed_start.tolist() == [True, True, False, True, False, True, False]
-    assert not allowed_trans[0, 6].item()  # O -> I-INVOICE_NUMBER blocked
-    assert not allowed_trans[1, 4].item()  # B-BILL_TO -> I-BUYER blocked
-    assert allowed_trans[1, 1].item()  # B-BILL_TO -> B-BILL_TO allowed
-    assert allowed_trans[1, 2].item()  # B-BILL_TO -> I-BILL_TO allowed
+    assert not allowed_trans[0, 6].item()  # O -> I-TOTAL blocked
+    assert not allowed_trans[1, 4].item()  # B-PROD_ITEM -> I-SUBTOTAL blocked
+    assert allowed_trans[1, 1].item()  # B-PROD_ITEM -> B-PROD_ITEM allowed
+    assert allowed_trans[1, 2].item()  # B-PROD_ITEM -> I-PROD_ITEM allowed
 
     crf = LinearChainCRF(num_tags=7, id2label=id2label)
     with torch.no_grad():
@@ -323,9 +323,9 @@ def test_crf_iob2_constraints_block_illegal_transitions() -> None:
         crf.end_transitions.zero_()
         crf.transitions.zero_()
 
-    # Case 1: O -> I-INVOICE_NUMBER strongly favored by emissions, must still be blocked
-    # Case 2: B-BILL_TO -> I-BUYER strongly favored by emissions, must still be blocked
-    # Case 3: START -> I-INVOICE_NUMBER strongly favored at t=0, must still be blocked
+    # Case 1: O -> I-TOTAL strongly favored by emissions, must still be blocked
+    # Case 2: B-PROD_ITEM -> I-SUBTOTAL strongly favored by emissions, must still be blocked
+    # Case 3: START -> I-TOTAL strongly favored at t=0, must still be blocked
     emissions = torch.full((3, 2, 7), -10.0)
     emissions[0, 0, 0] = 5.0
     emissions[0, 1, 6] = 10.0
@@ -397,29 +397,29 @@ def test_word_dropout_and_lexical_features() -> None:
 
 
 @pytest.mark.unit
-def test_bilstm_crf_v2_roundtrip_and_v1_backcompat(tmp_path: Path) -> None:
-    tokens_list = [["INVOICE", "INV/30-14/832", "Mclean-Cochran"]]
-    label_ids_list = [[0, 19, 13]]
+def test_bilstm_crf_v2_roundtrip_and_backcompat(tmp_path: Path) -> None:
+    tokens_list = [["TOTAL", "08/14/2019", "SAFEWAY"]]
+    label_ids_list = [[0, 7, 1]]
     vocab = Vocabulary.from_tokens(tokens_list, min_freq=1)
     ds = InvoiceSequenceDataset(tokens_list, label_ids_list, vocab=vocab)
     batch = collate_sequence_batch([ds[0]])
 
     id2label = {
         "0": "O",
-        "13": "B-SELLER_NAME",
-        "14": "I-SELLER_NAME",
-        "19": "B-INVOICE_NUMBER",
-        "20": "I-INVOICE_NUMBER",
+        "1": "B-STORE_NAME",
+        "2": "I-STORE_NAME",
+        "7": "B-DATE",
+        "8": "I-DATE",
     }
     full_id2label = {
-        str(i): id2label.get(str(i), f"B-ENT_{i}") for i in range(21)
+        str(i): id2label.get(str(i), f"B-ENT_{i}") for i in range(25)
     }
     full_label2id = {v: int(k) for k, v in full_id2label.items()}
 
     model = BiLSTMCRF(
         vocab_size=vocab.num_words,
         char_vocab_size=vocab.num_chars,
-        num_labels=21,
+        num_labels=25,
         word_emb_dim=16,
         char_emb_dim=8,
         char_num_filters=8,
@@ -466,10 +466,10 @@ def test_permute_bio_chunks_and_span_shuffle_dataset() -> None:
         "0": "O",
         "1": "B-TOTAL",
         "2": "I-TOTAL",
-        "3": "B-SELLER_NAME",
-        "4": "I-SELLER_NAME",
+        "3": "B-STORE_NAME",
+        "4": "I-STORE_NAME",
     }
-    tokens = ["INVOICE", "Acme", "LLC", "Note", "TOTAL", "100", "EUR"]
+    tokens = ["RECEIPT", "Trader", "Joes", "Note", "TOTAL", "100", "USD"]
     label_ids = [0, 3, 4, 0, 1, 2, 2]
     word_ids = [10, 11, 12, 13, 14, 15, 16]
     char_ids = [[i] for i in range(len(tokens))]
@@ -489,10 +489,10 @@ def test_permute_bio_chunks_and_span_shuffle_dataset() -> None:
             if tag.startswith("I-"):
                 ent = tag[2:]
                 assert idx > 0 and tags[idx - 1] in {f"B-{ent}", f"I-{ent}"}
-        # 'Acme LLC' and 'TOTAL 100 EUR' must remain contiguous in exact order
+        # 'Trader Joes' and 'TOTAL 100 USD' must remain contiguous in exact order
         joined = " ".join(t)
-        assert "Acme LLC" in joined
-        assert "TOTAL 100 EUR" in joined
+        assert "Trader Joes" in joined
+        assert "TOTAL 100 USD" in joined
 
     assert len(seen_orders) > 1
 
@@ -501,7 +501,7 @@ def test_permute_bio_chunks_and_span_shuffle_dataset() -> None:
     aug_ds = SpanShuffleDataset(base_ds, id2label=id2label, shuffle_prob=1.0, seed=42)
     sample = aug_ds[0]
     assert sample["length"] == len(tokens)
-    assert "Acme LLC" in " ".join(sample["tokens"])
+    assert "Trader Joes" in " ".join(sample["tokens"])
 
 
 @pytest.mark.unit
@@ -526,20 +526,20 @@ def test_locked_dropout_timestep_consistency_and_eval_identity() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("model_cls", [BiLSTMCRF, BiGRUCRF])
 def test_joint_crf_aux_ce_with_layer_norm_and_locked_dropout(tmp_path: Path, model_cls) -> None:
-    tokens_list = [["INVOICE", "TOTAL", "828.69", "EUR"]]
-    label_ids_list = [[0, 3, 4, 4]]
+    tokens_list = [["TOTAL", "$28.69", "USD", "RECEIPT"]]
+    label_ids_list = [[0, 23, 24, 24]]
     vocab = Vocabulary.from_tokens(tokens_list, min_freq=1)
     ds = InvoiceSequenceDataset(tokens_list, label_ids_list, vocab=vocab)
     batch = collate_sequence_batch([ds[0]])
 
-    id2label = {str(i): "O" if i == 0 else ("B-TOTAL" if i == 3 else ("I-TOTAL" if i == 4 else f"B-E{i}")) for i in range(21)}
+    id2label = {str(i): "O" if i == 0 else ("B-TOTAL" if i == 23 else ("I-TOTAL" if i == 24 else f"B-E{i}")) for i in range(25)}
     label2id = {v: int(k) for k, v in id2label.items()}
-    weights = torch.ones(21, dtype=torch.float32) * 1.5
+    weights = torch.ones(25, dtype=torch.float32) * 1.5
 
     model = model_cls(
         vocab_size=vocab.num_words,
         char_vocab_size=vocab.num_chars,
-        num_labels=21,
+        num_labels=25,
         word_emb_dim=16,
         char_emb_dim=8,
         char_num_filters=8,

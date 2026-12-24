@@ -1,10 +1,12 @@
 # DocuMind AI — Intelligent Document Processing & Conversational Analytics
 
-An end-to-end Intelligent Document Processing (IDP) and Conversational Analytics platform that transforms unstructured invoices, receipts, and financial PDFs into normalized PostgreSQL records and searchable ChromaDB vector embeddings, benchmarks five NLP sequence-labeling architectures, and answers analytical and semantic questions via a hybrid Text-to-SQL + RAG engine.
+An end-to-end Intelligent Document Processing (IDP) and Conversational Analytics platform that transforms unstructured receipts, invoices, and financial PDFs into normalized PostgreSQL records and searchable ChromaDB vector embeddings, benchmarks **6 NLP sequence-labeling models**, and answers analytical and semantic questions via a hybrid Text-to-SQL + RAG engine.
 
 ## Architecture Highlights
+- **WildReceipt Benchmark Contract (`25` Values-Only IOB2 Labels):** Built on the official OpenMMLab **WildReceipt** dataset (`1,739` real receipt photos: `1,014` train / `253` val / `472` official test across `split_mode="official"`), with 12 active entities (`STORE_NAME`, `STORE_ADDR`, `TEL`, `DATE`, `TIME`, `PROD_ITEM`, `PROD_QUANTITY`, `PROD_PRICE`, `SUBTOTAL`, `TAX`, `TIPS`, `TOTAL`) and keys/background mapped to `O`.
+  *(Prior prototyping on synthetic `mathieu1256/FATURA2-invoices` is archived permanently at Git tag `archive/fatura2-v1`.)*
 - **Hybrid Ingestion & OCR:** Digital PDF layer extraction (`PyMuPDF` / `pdfplumber`) + OpenCV preprocessing & `PaddleOCR` / `EasyOCR` fallback, normalized through a deterministic reading-order sorter into [`DocumentTokens`](src/idp_analytics/schemas.py).
-- **5-Architecture NLP Benchmark:** Controlled `seqeval` entity-level evaluation across **HMM**, **BiRNN**, **BiLSTM-CRF**, **BiGRU-CRF**, and **Transformers** (`bert-base-uncased` & `microsoft/layoutlmv3-base`) on `mathieu1256/FATURA2-invoices`.
+- **6-Model NLP Benchmark:** Controlled `seqeval` strict (`IOB2`) entity-level evaluation across **HMM** (`hmm`), **BiRNN-CRF** (`birnn_crf`), **BiLSTM-CRF** (`bilstm_crf`), **BiGRU-CRF** (`bigru_crf`), **BERT** (`bert`), and **LayoutLMv3** (`layoutlmv3`).
 - **Dual Storage:** Normalized relational tables in **PostgreSQL** (`documents`, `invoices`, `line_items`, `chat_*`) + metadata-synchronized document chunks in **ChromaDB**.
 - **Conversational Analytics:** 3-way router (`analytical` -> guarded read-only Text-to-SQL, `semantic` -> ChromaDB RAG, `hybrid` -> SQL-to-filtered-RAG) with validated [`ChartSpec`](src/idp_analytics/schemas.py) JSON visualizations and document summarization.
 
@@ -28,16 +30,16 @@ An end-to-end Intelligent Document Processing (IDP) and Conversational Analytics
    docker compose up -d
    ```
 
-4. **Prepare the FATURA2 dataset, frozen BIO labels, and canonical splits:**
+4. **Prepare the WildReceipt dataset, frozen 25-tag BIO schema, and canonical splits:**
    ```bash
    python scripts/prepare_data.py
    ```
 
 5. **Verify unit tests and lint:**
    ```bash
-   python -m pytest
+   python -m pytest -v
    python -m ruff check .
    ```
 
-## Master Plan & Roadmap
-See [plan.md](plan.md) for the complete architectural specification, data hygiene rules, guardrails, and phased implementation checklist.
+## Master Plan & Teammate Playbook
+See [plan.md](plan.md) for the complete WildReceipt data contract, teammate quick-start workflow, 6-model benchmark guide, Phase 4–6 database/analytics architecture, and repository guardrails.

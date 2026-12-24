@@ -51,7 +51,7 @@ def evaluate_bio_predictions(
         pred_tags: Predicted BIO tag sequences (`list[list[str]]`).
         model_name: Model identifier (e.g., `bilstm_crf`, `hmm`, `layoutlmv3`).
         split_name: Evaluated split (`val` or `test`).
-        split_mode: Split protocol (`inter` or `intra`).
+        split_mode: Split protocol (default `official`).
         latencies_ms: Optional per-document inference times in milliseconds.
         param_count: Optional model parameter count.
         checkpoint_size_mb: Optional serialized checkpoint size in megabytes.

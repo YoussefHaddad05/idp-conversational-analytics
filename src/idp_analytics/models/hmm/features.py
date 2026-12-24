@@ -30,8 +30,8 @@ SHAPES: tuple[str, ...] = (
     OTHER,
 )
 
-# Tokens of these shapes are always bucketed, even when frequent. A date seen three times as
-# INVOICE_DATE says nothing about its next label, but as a known word it would veto DUE_DATE.
+# Tokens of these shapes are always bucketed, even when frequent. A date or number seen in one
+# field (e.g., DATE vs TIME, or PROD_PRICE vs TOTAL) should not pin a literal surface token.
 VALUE_SHAPES = frozenset({NUM, CURRENCY, DATE, EMAIL, URL, PHONE, MIXED_ALNUM})
 
 _CURRENCY_SYMBOLS = "$€£¥"
@@ -52,7 +52,7 @@ _PHONE_RE = re.compile(r"[+(]?\d[\d()+.\-]*(x\d+)?")
 def _is_phone(token: str) -> bool:
     if not _PHONE_RE.fullmatch(token.replace("+(", "(", 1)):
         return False
-    # FATURA2 invoice numbers look like "2970-559", so short digit groups are not phones.
+    # Receipt codes/IDs can look like "2970-559", so short digit groups are not phones.
     min_digits = 7 if token[0] in "+(" else 9
     return sum(ch.isdigit() for ch in token) >= min_digits
 

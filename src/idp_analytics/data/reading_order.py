@@ -1,6 +1,6 @@
 """Deterministic 2D bounding-box normalization and reading-order sorting.
 
-Shared identically across FATURA2 dataset preparation and live PDF/OCR ingestion
+Shared identically across WildReceipt dataset preparation and live PDF/OCR ingestion
 so all models observe consistent top-to-bottom, left-to-right token sequences.
 """
 

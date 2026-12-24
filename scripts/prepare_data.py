@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Prepare official WildReceipt dataset for 5-model sequence benchmarking."
+        description="Prepare official WildReceipt dataset for 6-model sequence benchmarking."
     )
     parser.add_argument(
         "--dataset-config",
