@@ -1,5 +1,26 @@
 # Project Master Plan: DocuMind AI — Intelligent Document Processing & Conversational Analytics
 
+> ## Team Status & Start Here
+> **Current State (`main`):**
+> - **WildReceipt migration is complete and verified end-to-end:** `1,014` train / `253` val / `472` official test, `25` values-only IOB2 labels, `max_tokens = 229`, `0` invalid BIO docs, and `66` passing unit tests.
+> - **Archived FATURA2 benchmark:** Permanently preserved at Git tag **`archive/fatura2-v1`** for comparison in the final report.
+> - **BiLSTM-CRF is trained, tuned, and locked on `main`:** `0.9168` Micro-F1 / `0.8802` Support-Filtered Macro-F1 / `15.25%` Exact Doc Acc / `9.20 MB` checkpoint / `0.00e+00` CPU reload drift, confirming the full pipeline works cleanly.
+>
+> **Start Working Now:**
+> ```bash
+> git checkout main && git pull
+> git checkout -b feat/wildreceipt-<your-model>
+> python scripts/prepare_data.py
+> ```
+>
+> **Teammate Readiness:**
+> | Owner & Models | Status | Where to Start & Notes |
+> |---|---|---|
+> | **Marwan** (`hmm`, `birnn_crf`) | **100% ready now** | `configs/models/hmm.yaml` (`min_count: 10`), `configs/models/birnn_crf.yaml`, `scripts/train.py`, and `notebooks/02_kaggle_train_seq.ipynb` are live on `main` (`--split official`). |
+> | **Youssef** (`bigru_crf`, `bert`) | **`bigru_crf` 100% ready now; `bert` spec frozen** | Run `bigru_crf` via `configs/models/bigru_crf.yaml`, `scripts/kaggle_bigru.py`, and `notebooks/02_kaggle_train_seq.ipynb`. For `bert`, the subword alignment contract (`first-subword -100`, zero truncation since `max_tokens = 229`) is frozen in Section 4 so `bert.py` can be built immediately; shared `notebooks/03_kaggle_train_tfm.ipynb` will be pushed next alongside `LayoutLMv3`. |
+>
+> **Tuning Tip (`birnn_crf` / `bigru_crf`):** Use the locked `configs/models/bilstm_crf.yaml` (`hidden_dim: 192`, `dropout: 0.35`, `word_dropout: 0.15`, `lr: 0.0015`, `ema_decay: 0.99`, `lowercase_words: true`) as your reference starting point when tuning on `val`.
+
 You are acting as a Principal ML/NLP Engineer and Full-Stack Data Architect helping build a production-grade, academically rigorous repository from scratch. Follow every architectural requirement, data contract, benchmark guardrail, and repository layout rule defined below.
 
 ---
@@ -47,24 +68,13 @@ Build an end-to-end system that converts unstructured documents (scanned receipt
 
 ---
 
-## 3. Teammate Quick-Start & Data Loading Guide
+## 3. Environment Setup & Canonical Data Loaders
 
-Every teammate starting a model or feature branch can work directly from `main` using these exact commands:
+After running the **Start Here** git + `prepare_data.py` commands above:
 
 ```bash
-# 1. Sync main and create a clean feature branch
-git checkout main && git pull
-git checkout -b feat/wildreceipt-<your-model>
-
-# 2. Install editable package + dev & ML dependencies
 pip install -e ".[dev,ml]"
-
-# 3. Download WildReceipt, freeze labels/splits, build processed Parquets & audit
-python scripts/prepare_data.py
-
-# 4. Run unit tests & lint
-python -m pytest -v
-python -m ruff check .
+python -m pytest -v && python -m ruff check .
 ```
 
 ### Canonical Data Loading Snippets (Zero-Leakage)
