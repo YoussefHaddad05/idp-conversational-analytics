@@ -1,0 +1,96 @@
+{
+  "model_name": "bilstm_crf",
+  "split_name": "test",
+  "split_mode": "official",
+  "num_docs": 472,
+  "micro_precision": 0.915661,
+  "micro_recall": 0.917876,
+  "micro_f1": 0.916767,
+  "macro_f1": 0.880164,
+  "support_filtered_macro_f1": 0.880164,
+  "zero_support_entities": [],
+  "exact_match_doc_accuracy": 0.152542,
+  "avg_latency_ms": 13.8817,
+  "p95_latency_ms": 23.1567,
+  "param_count": 2385884,
+  "checkpoint_size_mb": 9.1991,
+  "per_entity": {
+    "STORE_NAME": {
+      "precision": 0.878277,
+      "recall": 0.79357,
+      "f1": 0.833778,
+      "support": 591
+    },
+    "STORE_ADDR": {
+      "precision": 0.866573,
+      "recall": 0.880171,
+      "f1": 0.873319,
+      "support": 701
+    },
+    "TEL": {
+      "precision": 0.902821,
+      "recall": 0.96,
+      "f1": 0.930533,
+      "support": 300
+    },
+    "DATE": {
+      "precision": 0.979263,
+      "recall": 0.963719,
+      "f1": 0.971429,
+      "support": 441
+    },
+    "TIME": {
+      "precision": 0.910755,
+      "recall": 0.961353,
+      "f1": 0.93537,
+      "support": 414
+    },
+    "PROD_ITEM": {
+      "precision": 0.933112,
+      "recall": 0.94728,
+      "f1": 0.940142,
+      "support": 2371
+    },
+    "PROD_QUANTITY": {
+      "precision": 0.953784,
+      "recall": 0.946179,
+      "f1": 0.949967,
+      "support": 1505
+    },
+    "PROD_PRICE": {
+      "precision": 0.932791,
+      "recall": 0.962881,
+      "f1": 0.947597,
+      "support": 2263
+    },
+    "SUBTOTAL": {
+      "precision": 0.852273,
+      "recall": 0.813008,
+      "f1": 0.832178,
+      "support": 369
+    },
+    "TAX": {
+      "precision": 0.840659,
+      "recall": 0.838356,
+      "f1": 0.839506,
+      "support": 365
+    },
+    "TIPS": {
+      "precision": 0.857143,
+      "recall": 0.62069,
+      "f1": 0.72,
+      "support": 29
+    },
+    "TOTAL": {
+      "precision": 0.814471,
+      "recall": 0.763478,
+      "f1": 0.788151,
+      "support": 575
+    }
+  },
+  "metadata": {
+    "best_epoch": 29,
+    "best_val_support_filtered_macro_f1": 0.888857,
+    "checkpoint_path": "/kaggle/working/idp-conversational-analytics/checkpoints/bilstm_crf/best_model.pt"
+  }
+}

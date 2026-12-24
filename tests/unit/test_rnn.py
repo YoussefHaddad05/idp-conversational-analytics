@@ -116,9 +116,11 @@ def test_shared_trainer_learns_saves_and_reloads(use_crf: bool, tmp_path: Path) 
 
 
 @pytest.mark.unit
-def test_yaml_differs_from_bilstm_only_in_name() -> None:
+def test_yaml_matches_shared_wildreceipt_contract() -> None:
     rnn = load_yaml("configs/models/birnn_crf.yaml")
     lstm = load_yaml("configs/models/bilstm_crf.yaml")
-    assert rnn["model"].pop("name") == BiRNNCRF.MODEL_NAME
-    assert lstm["model"].pop("name") == "bilstm_crf"
-    assert rnn == lstm
+    assert rnn["model"]["name"] == BiRNNCRF.MODEL_NAME
+    assert lstm["model"]["name"] == "bilstm_crf"
+    assert rnn["training"]["split_mode"] == lstm["training"]["split_mode"] == "official"
+    assert set(rnn["model"].keys()) == set(lstm["model"].keys())
+    assert set(rnn["training"].keys()) == set(lstm["training"].keys())

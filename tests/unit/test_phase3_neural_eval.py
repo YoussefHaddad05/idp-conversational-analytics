@@ -452,12 +452,15 @@ def test_bilstm_crf_v2_roundtrip_and_backcompat(tmp_path: Path) -> None:
     preds = loaded.predict(tokens_list)
     assert len(preds) == 1 and len(preds[0]) == 3
 
-    # Verify backwards compatibility with existing v1 checkpoint if present
-    v1_path = resolve_path("artifacts/checkpoints/bilstm_crf_best_model.pt")
-    if v1_path.exists():
-        v1_loaded = BiLSTMCRF.load(v1_path, device="cpu")
-        v1_preds = v1_loaded.predict([["INVOICE", "TOTAL", "828.69", "EUR"]])
-        assert v1_preds == [["O", "B-TOTAL", "I-TOTAL", "I-TOTAL"]]
+    # Verify committed WildReceipt checkpoint reloads and applies lowercase_words cleanly
+    ckpt_artifact = resolve_path("artifacts/checkpoints/bilstm_crf_best_model.pt")
+    if ckpt_artifact.exists():
+        real_loaded = BiLSTMCRF.load(ckpt_artifact, device="cpu")
+        assert real_loaded.num_labels == 25
+        assert real_loaded._vocab is not None and real_loaded._vocab.lowercase_words is True
+        real_preds = real_loaded.predict([["TOTAL", "$18.45"]])
+        assert len(real_preds) == 1 and len(real_preds[0]) == 2
+        assert real_preds[0][0] == "O" and real_preds[0][1] == "B-TOTAL"
 
 
 @pytest.mark.unit

@@ -114,12 +114,13 @@ All 6 models MUST implement `BaseSequenceTagger` (`fit`, `predict`, `save`, `loa
    - Starting point in `configs/models/hmm.yaml`: `min_count: 10`, `split_mode: official` (smoke sanity check on WildReceipt achieved `0.6061` Micro-F1 / `0.4527` Support-Filtered Macro-F1—verifying real, non-saturated benchmark difficulty).
 2. **BiRNN-CRF (`birnn_crf`, Owner: Marwan) — `src/idp_analytics/models/neural/rnn.py`:**
    - Bidirectional Vanilla `tanh` RNN sharing `WordCharEmbedding`, `LinearChainCRF` (strict IOB2 constraints), `LayerNorm`/`LockedDropout`, and `NeuralSequenceTrainer` (`configs/models/birnn_crf.yaml`).
-3. **BiLSTM-CRF (`bilstm_crf`, Owner: Haddad) — `src/idp_analytics/models/neural/bilstm_crf.py`:**
-   - Shared neural stack (`WordCharEmbedding`, multi-kernel Char-CNN `[2, 3, 4, 5]`, 16 lexical features, `word_dropout=0.25`, `LayerNorm`, `LockedDropout`, strict IOB2 `LinearChainCRF`, joint CRF + aux calibrated CE, `ModelEMA`).
-   - Config tuned for `1,014` real receipts (`configs/models/bilstm_crf.yaml`): `batch_size: 16`, `hidden_dim: 128`, `dropout: 0.40`, `word_dropout: 0.25`, `weight_decay: 0.001`, `max_epochs: 40`, `span_shuffle_prob: 0.0`.
+3. **BiLSTM-CRF (`bilstm_crf`, Owner: Haddad) — *Completed* (`src/idp_analytics/models/neural/bilstm_crf.py`):**
+   - Shared neural stack (`WordCharEmbedding`, multi-kernel Char-CNN `[2, 3, 4, 5]`, 16 lexical features, `word_dropout=0.15`, `LayerNorm`, `LockedDropout`, strict IOB2 `LinearChainCRF`, joint CRF + aux calibrated CE, `ModelEMA`).
+   - Tuned winner config (`configs/models/bilstm_crf.yaml`): `hidden_dim: 192`, `dropout: 0.35`, `word_dropout: 0.15`, `batch_size: 16`, `lr: 0.0015`, `weight_decay: 0.001`, `ema_decay: 0.99`, `max_epochs: 50`, `patience: 10`, `lowercase_words: true`, `span_shuffle_prob: 0.0`.
+   - **Verified WildReceipt `official/test` Result (`reports/metrics/bilstm_crf_official.json`):** `Micro-F1: 0.9168`, `Support-Filtered Macro-F1: 0.8802`, `Exact-Match Doc Accuracy: 15.25%`, `2,385,884` params, `9.20 MB` checkpoint (`artifacts/checkpoints/bilstm_crf_best_model.pt`), `13.88 ms/doc` avg latency (`val_sf_macro_f1 = 0.8889` at epoch 29).
 4. **BiGRU-CRF (`bigru_crf`, Owner: Youssef) — `src/idp_analytics/models/neural/bigru_crf.py`:**
    - Bidirectional GRU on the identical shared neural stack (`configs/models/bigru_crf.yaml`) for a controlled cell/parameter/speed/F1 comparison; includes CLI/Kaggle helper `scripts/kaggle_bigru.py`.
-   - **Kaggle Training Workflow for Models 2–4:** Run `notebooks/02_kaggle_train_seq.ipynb` (`SPLIT_MODE = "official"`), setting `MODEL_NAME` (`birnn_crf`, `bilstm_crf`, or `bigru_crf`) and `BRANCH` (to your feature branch when training before PR merge). Commit `<model_name>_official.json` and `< 50 MB` `artifacts/checkpoints/<model_name>_best_model.pt`.
+   - **Kaggle Training Workflow for Models 2–4:** Run `notebooks/02_kaggle_train_seq.ipynb` (`SPLIT_MODE = "official"`), setting `MODEL_NAME` (`birnn_crf`, `bilstm_crf`, or `bigru_crf`) and `BRANCH` (to your feature branch when training before PR merge). `scripts/train.py` writes raw run checkpoints to `checkpoints/<model_name>/best_model.pt` (git-ignored) and the notebook exports `<model_name>_official.json` + `<model_name>_best_model.pt` (`< 50 MB`); copy/commit those into `reports/metrics/` and `artifacts/checkpoints/<model_name>_best_model.pt`.
 5. **Text-Only Transformer (`bert`, Owner: Youssef) — `src/idp_analytics/models/transformers/`:**
    - `bert-base-uncased` / `distilbert-base-uncased` with first-subword BIO label alignment (`-100` on continuation subwords) merged back cleanly to word-level BIO tag sequences before calling `evaluate_bio_predictions`.
    - No chunk truncation required on WildReceipt (`max_tokens = 229 <= 512`), though helper should still safely guard `max_length=512` for arbitrary uploads.
@@ -181,7 +182,7 @@ idp-conversational-analytics/
 │   └── models/
 │       ├── hmm.yaml                # min_count: 10, split_mode: official
 │       ├── birnn_crf.yaml          # batch_size: 16, hidden_dim: 128, split_mode: official
-│       ├── bilstm_crf.yaml         # batch_size: 16, hidden_dim: 128, split_mode: official
+│       ├── bilstm_crf.yaml         # Completed & tuned (hidden_dim: 192, lowercase_words: true, 0.9168 Micro-F1)
 │       ├── bigru_crf.yaml          # batch_size: 16, hidden_dim: 128, split_mode: official
 │       ├── bert.yaml               # Pending (Phase 3)
 │       └── layoutlmv3.yaml         # Pending (Phase 3)
@@ -240,7 +241,7 @@ idp-conversational-analytics/
   - [x] Implement shared `BaseSequenceTagger`, `evaluation/metrics.py`, `HMMTagger`, shared neural stack (`embeddings.py`, `crf.py`, `augmentation.py`, `trainer.py`), `BiRNNCRF`, `BiLSTMCRF`, `BiGRUCRF`, `scripts/train.py`, and `notebooks/02_kaggle_train_seq.ipynb`.
   - [ ] Tune & commit **HMM** (`hmm`) on WildReceipt (`reports/metrics/hmm_official.json` + `<50 MB` checkpoint).
   - [ ] Train & commit **BiRNN-CRF** (`birnn_crf`) on Kaggle GPU (`reports/metrics/birnn_crf_official.json`).
-  - [ ] Train & commit **BiLSTM-CRF** (`bilstm_crf`) on Kaggle GPU (`reports/metrics/bilstm_crf_official.json`).
+  - [x] Train & commit **BiLSTM-CRF** (`bilstm_crf`) on Kaggle GPU (`official/test`: `Micro-F1: 0.9168`, `SF-Macro-F1: 0.8802`, `Exact Doc Acc: 15.25%`, `2,385,884` params, `9.20 MB` `artifacts/checkpoints/bilstm_crf_best_model.pt`, `val_sf_macro_f1 = 0.8889`, `hidden_dim=192`, `lowercase_words=true`, `ema_decay=0.99`).
   - [ ] Train & commit **BiGRU-CRF** (`bigru_crf`) on Kaggle GPU (`reports/metrics/bigru_crf_official.json`).
   - [ ] Implement & train **BERT** (`bert`) on Kaggle GPU (`reports/metrics/bert_official.json`, host `> 50 MB` weights externally).
   - [ ] Implement & train **LayoutLMv3** (`layoutlmv3`) on Kaggle GPU (`reports/metrics/layoutlmv3_official.json`, host `> 50 MB` weights externally).
