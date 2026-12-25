@@ -385,6 +385,17 @@ def train_layoutlmv3(
     val_records, _ = _load_layoutlmv3_records("val", split_mode, limit=eval_limit)
     test_records, _ = _load_layoutlmv3_records("test", split_mode, limit=eval_limit)
 
+    use_word_pooling = bool(
+        m_cfg.get("use_word_pooling", t_cfg.get("use_word_pooling", False))
+    )
+    use_o_context_split = bool(
+        m_cfg.get("use_o_context_split", t_cfg.get("use_o_context_split", False))
+    )
+    num_msd = int(m_cfg.get("num_msd", t_cfg.get("num_msd", 5)))
+    head_dropout = float(m_cfg.get("head_dropout", t_cfg.get("head_dropout", 0.2)))
+    bbox_jitter = int(t_cfg.get("bbox_jitter", m_cfg.get("bbox_jitter", 0)))
+    val_metric = str(t_cfg.get("val_metric", m_cfg.get("val_metric", "sf_macro_f1")))
+
     head_lr_multiplier = float(
         t_cfg.get("head_lr_multiplier", m_cfg.get("head_lr_multiplier", 1.0))
     )
@@ -409,6 +420,12 @@ def train_layoutlmv3(
         max_length=int(m_cfg.get("max_length", 512)),
         stride=int(m_cfg.get("stride", 128)),
         use_iob2_repair=bool(m_cfg.get("use_iob2_repair", True)),
+        use_word_pooling=use_word_pooling,
+        use_o_context_split=use_o_context_split,
+        num_msd=num_msd,
+        head_dropout=head_dropout,
+        bbox_jitter=bbox_jitter,
+        val_metric=val_metric,
         head_lr_multiplier=head_lr_multiplier,
         lr_scheduler=lr_scheduler,
         label_smoothing=label_smoothing,
@@ -435,6 +452,8 @@ def train_layoutlmv3(
         class_weight_power=class_weight_power,
         class_weight_max=class_weight_max,
         ema_decay=ema_decay,
+        bbox_jitter=bbox_jitter,
+        val_metric=val_metric,
         max_grad_norm=float(t_cfg.get("max_grad_norm", 1.0)),
         max_epochs=eff_epochs,
         min_epochs=1 if smoke_test else int(t_cfg.get("min_epochs", 3)),

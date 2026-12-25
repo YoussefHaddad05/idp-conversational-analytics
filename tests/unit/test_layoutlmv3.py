@@ -8,17 +8,23 @@ from typing import Any
 import pytest
 import torch
 from PIL import Image
-from transformers import LayoutLMv3Config, LayoutLMv3ForTokenClassification
+from transformers import LayoutLMv3Config, LayoutLMv3ForTokenClassification, LayoutLMv3Model
 
 from idp_analytics.data.bio_converter import load_labels_json
 from idp_analytics.models.transformers.layoutlmv3 import (
     LayoutLMv3Tagger,
+    LayoutLMv3WordPoolingModel,
     align_word_labels_to_subwords,
+    apply_bbox_jitter_to_chunk,
+    apply_o_context_split,
     build_layoutlmv3_optimizer_param_groups,
+    build_o_context_label_maps,
     clamp_bbox,
     clamp_bboxes,
     compute_layoutlmv3_class_weights,
+    compute_line_y_ranks,
     load_rgb_image,
+    marginalize_o_context_probs,
     repair_iob2_sequence,
 )
 
@@ -285,6 +291,232 @@ def test_layoutlmv3_fit_predict_chunking_and_save_load_roundtrip(tmp_path: Path)
         device="cpu",
     )
     assert preds_after == preds_before
+
+
+@pytest.mark.unit
+def test_o_context_split_and_probability_marginalization() -> None:
+    labels_cfg = load_labels_json()
+    aug_id2label, aug_label2id, o_aux_ids = build_o_context_label_maps(
+        labels_cfg["id2label"],
+        labels_cfg["label2id"],
+    )
+    assert len(aug_id2label) == 37
+    assert len(o_aux_ids) == 12
+    assert aug_label2id["O>TOTAL"] >= 25
+
+    split_ids = apply_o_context_split(
+        ["O", "O", "B-TOTAL", "O"],
+        aug_label2id,
+    )
+    assert split_ids == [
+        aug_label2id["O"],
+        aug_label2id["O>TOTAL"],
+        aug_label2id["B-TOTAL"],
+        aug_label2id["O"],
+    ]
+
+    # Construct probs via log-probs: P(O)=0.32, P(O>TOTAL)=0.32, P(B-TOTAL)=0.36
+    # Neither individual O* exceeds 0.36, yet marginalized P(O)=0.64 > 0.36 -> must select O (0)
+    target_probs = torch.full((1, 1, 37), 1e-8)
+    o_id = aug_label2id["O"]
+    o_tot_id = aug_label2id["O>TOTAL"]
+    b_tot_id = aug_label2id["B-TOTAL"]
+    target_probs[0, 0, o_id] = 0.32
+    target_probs[0, 0, o_tot_id] = 0.32
+    target_probs[0, 0, b_tot_id] = 0.36
+    target_probs = target_probs / target_probs.sum(dim=-1, keepdim=True)
+    logits = torch.log(target_probs)
+
+    # Without marginalization argmax would choose B-TOTAL (23)
+    assert int(logits.argmax(dim=-1).item()) == b_tot_id
+    marg_probs = marginalize_o_context_probs(
+        logits,
+        o_base_id=o_id,
+        o_aux_ids=o_aux_ids,
+        num_base_labels=25,
+    )
+    assert marg_probs.shape == (1, 1, 25)
+    assert marg_probs[0, 0, o_id].item() == pytest.approx(0.64, abs=1e-4)
+    assert int(marg_probs.argmax(dim=-1).item()) == o_id
+
+
+@pytest.mark.unit
+def test_layoutlmv3_v3_word_pooling_jitter_composite_and_roundtrip(tmp_path: Path) -> None:
+    import random
+
+    labels_cfg = load_labels_json()
+    id2label = labels_cfg["id2label"]
+    label2id = labels_cfg["label2id"]
+    tiny_cfg = LayoutLMv3Config(
+        vocab_size=128,
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        intermediate_size=64,
+        max_position_embeddings=64,
+        coordinate_size=4,
+        shape_size=8,
+        input_size=32,
+        patch_size=16,
+    )
+    torch.manual_seed(42)
+    backbone = LayoutLMv3Model(tiny_cfg)
+    wp_model = LayoutLMv3WordPoolingModel(
+        backbone,
+        num_labels=37,
+        num_msd=5,
+        head_dropout=0.2,
+    )
+    processor = _DummyLayoutLMv3Processor(vocab_size=128, image_size=32)
+
+    tagger = LayoutLMv3Tagger(
+        pretrained_model_name="tiny-offline-layoutlmv3-v3",
+        num_labels=25,
+        id2label=id2label,
+        label2id=label2id,
+        max_length=12,
+        stride=4,
+        use_word_pooling=True,
+        use_o_context_split=True,
+        num_msd=5,
+        head_dropout=0.2,
+        bbox_jitter=6,
+        val_metric="composite",
+        head_lr_multiplier=5.0,
+        lr_scheduler="cosine",
+        label_smoothing=0.03,
+        ema_decay=0.995,
+        model=wp_model,
+        processor=processor,
+    )
+    assert tagger.num_labels == 37
+    assert tagger.num_base_labels == 25
+
+    # Verify 4 optimizer param groups place head/layer_weights/word_proj at 5x LR
+    groups = build_layoutlmv3_optimizer_param_groups(
+        tagger.model,
+        lr=3.5e-5,
+        weight_decay=0.02,
+        head_lr_multiplier=5.0,
+    )
+    assert len(groups) == 4
+    lr_wd_pairs = {(round(g["lr"], 8), round(g["weight_decay"], 4)) for g in groups}
+    assert lr_wd_pairs == {
+        (round(3.5e-5, 8), 0.02),
+        (round(3.5e-5, 8), 0.0),
+        (round(1.75e-4, 8), 0.02),
+        (round(1.75e-4, 8), 0.0),
+    }
+
+    # Verify line_y_ranks and bbox_jitter bounds
+    ranks = compute_line_y_ranks([[0, 100, 50, 120], [60, 100, 100, 120], [0, 300, 50, 320]])
+    assert ranks == pytest.approx([0.0, 0.0, 1.0])
+
+    img_a = tmp_path / "a.png"
+    Image.new("RGB", (32, 32), color="white").save(img_a)
+    tokens_long = ["SAFEWAY", "TOTAL:", "$42.50", "CASH", "TAX:", "$3.20", "END"]
+    records = [
+        {
+            "sample_id": "doc_0",
+            "image_path": str(img_a),
+            "tokens": ["WALMART", "TAX:", "$1.20"],
+            "bboxes": [[10, 10, 100, 40], [10, 50, 80, 70], [100, 50, 200, 70]],
+            "bio_tags": ["B-STORE_NAME", "O", "B-TAX"],
+            "label_ids": [1, 0, 19],
+        },
+        {
+            "sample_id": "doc_1_long",
+            "image_path": str(img_a),
+            "tokens": tokens_long,
+            "bboxes": [[i * 100, 10, i * 100 + 80, 40] for i in range(len(tokens_long))],
+            "bio_tags": ["B-STORE_NAME", "O", "B-TOTAL", "O", "O", "B-TAX", "O"],
+            "label_ids": [1, 0, 23, 0, 0, 19, 0],
+        },
+    ]
+
+    # Quick jitter bounds check on first sample
+    from idp_analytics.models.transformers.layoutlmv3 import _encode_document_chunks
+
+    sample_chunk = _encode_document_chunks(
+        processor,
+        image=Image.new("RGB", (32, 32), color="white"),
+        tokens=records[0]["tokens"],
+        bboxes=records[0]["bboxes"],
+        max_length=12,
+        stride=4,
+        label_ids=records[0]["label_ids"],
+    )[0]
+    jittered = apply_bbox_jitter_to_chunk(sample_chunk, 6, random.Random(42))
+    jb = jittered["bbox"]
+    assert torch.all((jb >= 0) & (jb <= 1000))
+    assert torch.all(jb[:, 0] <= jb[:, 2]) and torch.all(jb[:, 1] <= jb[:, 3])
+
+    result = tagger.fit(
+        train_records=records,
+        val_records=records,
+        test_records=records,
+        split_mode="official",
+        batch_size=2,
+        grad_accum_steps=1,
+        eval_batch_size=2,
+        lr=3.5e-5,
+        head_lr_multiplier=5.0,
+        weight_decay=0.02,
+        lr_scheduler="cosine",
+        label_smoothing=0.03,
+        ema_decay=0.995,
+        bbox_jitter=6,
+        val_metric="composite",
+        max_epochs=3,
+        min_epochs=3,
+        patience=1,
+        fp16=False,
+        device="cpu",
+        checkpoint_dir=tmp_path / "ckpts_v3",
+        metrics_dir=tmp_path / "metrics_v3",
+    )
+
+    ckpt_dir = Path(result["checkpoint_path"])
+    assert (ckpt_dir / "word_head.pt").is_file()
+    assert len(result["history"]) == 3  # min_epochs=3 guards early stop
+    assert "val_composite" in result["history"][0]
+    assert result["test_metrics"]["num_docs"] == 2
+
+    reloaded = LayoutLMv3Tagger.load(ckpt_dir, device="cpu", processor=processor)
+    assert reloaded.use_word_pooling is True
+    assert reloaded.use_o_context_split is True
+    assert reloaded.num_labels == 37
+    assert reloaded.num_base_labels == 25
+    assert isinstance(reloaded.model, LayoutLMv3WordPoolingModel)
+
+    preds_before = tagger.predict(
+        [r["tokens"] for r in records],
+        bboxes=[r["bboxes"] for r in records],
+        image_paths=[r["image_path"] for r in records],
+        device="cpu",
+    )
+    preds_after = reloaded.predict(
+        [r["tokens"] for r in records],
+        bboxes=[r["bboxes"] for r in records],
+        image_paths=[r["image_path"] for r in records],
+        device="cpu",
+    )
+    assert [len(p) for p in preds_after] == [len(r["tokens"]) for r in records]
+    assert preds_after == preds_before
+    # Predictions must never emit raw auxiliary O>* strings
+    assert all(not tag.startswith("O>") for seq in preds_after for tag in seq)
+
+    # Verify ModelEMA step-ramped warmup formula: eff_decay = min(decay, (1 + step) / (10 + step))
+    from idp_analytics.models.neural.trainer import ModelEMA
+
+    p = torch.nn.Parameter(torch.zeros(1))
+    dummy_mod = torch.nn.Module()
+    dummy_mod.register_parameter("w", p)
+    ema = ModelEMA(dummy_mod, decay=0.995, use_warmup=True)
+    with torch.no_grad():
+        p.fill_(1.0)
+    ema.update(dummy_mod)  # step 1: eff_decay = 2/11 -> shadow = 9/11
+    assert ema.shadow["w"].item() == pytest.approx(9.0 / 11.0, abs=1e-6)
 
 
 @pytest.mark.unit
