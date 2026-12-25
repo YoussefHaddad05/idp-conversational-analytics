@@ -4,10 +4,11 @@
 > **Current State (`main`):**
 > - **WildReceipt migration is complete and verified end-to-end:** `1,014` train / `253` val / `472` official test, `25` values-only IOB2 labels, `max_tokens = 229`, `0` invalid BIO docs, and `80` passing unit tests.
 > - **Archived FATURA2 benchmark:** Permanently preserved at Git tag **`archive/fatura2-v1`** for comparison in the final report.
-> - **4 of 6 models are trained, tuned, and locked on `main`** (verified `0.00e+00` CPU reload drift across the 3 sequence baselines; LayoutLMv3 verified with local CPU probe):
+> - **5 of 6 models are trained, tuned, and locked on `main`** (verified `0.00e+00` CPU reload drift across the 4 recurrent/HMM baselines; LayoutLMv3 verified with local CPU probe):
 >   - **HMM (`hmm`):** `0.8154` Micro-F1 / `0.7452` SF-Macro-F1 / `4.03%` Exact Doc Acc (`48,764` params, `1.29 ms/doc`, `0.19 MB`, `context_words=3` lookahead state splitting)
 >   - **BiRNN-CRF (`birnn_crf`):** `0.9067` Micro-F1 / `0.8694` SF-Macro-F1 / `12.50%` Exact Doc Acc (`1.02M` params, `14.62 ms/doc`, `3.98 MB`)
 >   - **BiLSTM-CRF (`bilstm_crf`):** `0.9168` Micro-F1 / `0.8802` SF-Macro-F1 / `15.25%` Exact Doc Acc (`2.39M` params, `13.88 ms/doc`, `9.20 MB`)
+>   - **BiGRU-CRF (`bigru_crf`):** `0.9176` Micro-F1 / `0.8810` SF-Macro-F1 / `14.83%` Exact Doc Acc (`1.27M` params, `4.96 MB`)
 >   - **LayoutLMv3 (`layoutlmv3`):** `0.9484` Micro-F1 / `0.9118` SF-Macro-F1 / `26.27%` ExactDoc (`126.5M` params, `99.41 ms/doc` on T4 GPU, `482.8 MB` weights stored externally / gitignored)
 >
 > **Start Working Now:**
@@ -17,14 +18,14 @@
 > python scripts/prepare_data.py
 > ```
 >
-> **Teammate Readiness (4 of 6 Locked; Remaining: `bigru_crf`, `bert`):**
+> **Teammate Readiness (5 of 6 Locked; Remaining: `bert`):**
 > | Owner & Models | Status | Where to Start & Notes |
 > |---|---|---|
 > | **Marwan** (`hmm`, `birnn_crf`) | **Completed & merged (`PR #5`)** | Both `hmm` (`0.8154 / 0.7452`) and `birnn_crf` (`0.9067 / 0.8694`) are locked on `main` (`artifacts/checkpoints/`, `reports/metrics/`). |
-> | **Youssef** (`bigru_crf`, `bert`) | **`bigru_crf` & `03_kaggle_train_tfm.ipynb` ready; `bert` spec frozen** | Run `bigru_crf` via `configs/models/bigru_crf.yaml`, `scripts/kaggle_bigru.py`, and `notebooks/02_kaggle_train_seq.ipynb`. For `bert`, first-subword `-100` alignment is frozen in Section 4 (`max_tokens = 229`, zero truncation); `notebooks/03_kaggle_train_tfm.ipynb` (`MODEL_NAME = "bert"`) is ready on `main`. |
+> | **Youssef** (`bigru_crf`, `bert`) | **`bigru_crf` completed; `03_kaggle_train_tfm.ipynb` ready for `bert`** | `bigru_crf` (`0.9176 / 0.8810`) is locked on `main` (`artifacts/checkpoints/bigru_crf_best_model.pt`). For `bert`, first-subword `-100` alignment is frozen in Section 4 (`max_tokens = 229`, zero truncation); `notebooks/03_kaggle_train_tfm.ipynb` (`MODEL_NAME = "bert"`) is ready on `main`. |
 > | **Haddad** (`bilstm_crf`, `layoutlmv3`) | **Completed (`bilstm_crf` & `layoutlmv3`)** | Both `bilstm_crf` (`0.9168 / 0.8802`) and `layoutlmv3` (`0.9484 / 0.9118`) are locked on `main`; moving to Phase 4 PostgreSQL + ChromaDB next. |
 >
-> **Tuning Tip (`bigru_crf`):** Use the locked `configs/models/bilstm_crf.yaml` (`hidden_dim: 192`, `dropout: 0.35`, `word_dropout: 0.15`, `lr: 0.0015`, `ema_decay: 0.99`, `lowercase_words: true`) as your reference starting point when tuning on `val`.
+> **Note (`bert`):** Use `notebooks/03_kaggle_train_tfm.ipynb` with `MODEL_NAME = "bert"` and keep `> 50 MB` weights out of regular Git.
 
 You are acting as a Principal ML/NLP Engineer and Full-Stack Data Architect helping build a production-grade, academically rigorous repository from scratch. Follow every architectural requirement, data contract, benchmark guardrail, and repository layout rule defined below.
 
@@ -133,9 +134,9 @@ All 6 models MUST implement `BaseSequenceTagger` (`fit`, `predict`, `save`, `loa
    - Shared neural stack (`WordCharEmbedding`, multi-kernel Char-CNN `[2, 3, 4, 5]`, 16 lexical features, `word_dropout=0.15`, `LayerNorm`, `LockedDropout`, strict IOB2 `LinearChainCRF`, joint CRF + aux calibrated CE, `ModelEMA`).
    - Tuned winner config (`configs/models/bilstm_crf.yaml`): `hidden_dim: 192`, `dropout: 0.35`, `word_dropout: 0.15`, `batch_size: 16`, `lr: 0.0015`, `weight_decay: 0.001`, `ema_decay: 0.99`, `max_epochs: 50`, `patience: 10`, `lowercase_words: true`, `span_shuffle_prob: 0.0`.
    - **Verified WildReceipt `official/test` Result (`reports/metrics/bilstm_crf_official.json`):** `Micro-F1: 0.9168`, `Support-Filtered Macro-F1: 0.8802`, `Exact-Match Doc Accuracy: 15.25%`, `2,385,884` params, `9.20 MB` checkpoint (`artifacts/checkpoints/bilstm_crf_best_model.pt`), `13.88 ms/doc` avg latency (`val_sf_macro_f1 = 0.8889` at epoch 29).
-4. **BiGRU-CRF (`bigru_crf`, Owner: Youssef) — `src/idp_analytics/models/neural/bigru_crf.py`:**
-   - Bidirectional GRU on the identical shared neural stack (`configs/models/bigru_crf.yaml`) for a controlled cell/parameter/speed/F1 comparison; includes CLI/Kaggle helper `scripts/kaggle_bigru.py`.
-   - **Kaggle Training Workflow for Models 2–4:** Run `notebooks/02_kaggle_train_seq.ipynb` (`SPLIT_MODE = "official"`), setting `MODEL_NAME` (`birnn_crf`, `bilstm_crf`, or `bigru_crf`) and `BRANCH` (to your feature branch when training before PR merge). `scripts/train.py` writes raw run checkpoints to `checkpoints/<model_name>/best_model.pt` (git-ignored) and the notebook exports `<model_name>_official.json` + `<model_name>_best_model.pt` (`< 50 MB`); copy/commit those into `reports/metrics/` and `artifacts/checkpoints/<model_name>_best_model.pt`.
+4. **BiGRU-CRF (`bigru_crf`, Owner: Youssef) — *Completed* (`src/idp_analytics/models/neural/bigru_crf.py`):**
+   - Bidirectional GRU on the identical shared neural stack (`configs/models/bigru_crf.yaml`: `hidden_dim: 128`, `dropout: 0.40`, `word_dropout: 0.25`, `lr: 0.001`, `ema_decay: 0.995`, `lowercase_words: false`).
+   - **Verified WildReceipt `official/test` Result (`reports/metrics/bigru_crf_official.json`):** `Micro-F1: 0.9176`, `Support-Filtered Macro-F1: 0.8810`, `Exact-Match Doc Accuracy: 14.83%`, `1,273,820` (`1.27M`) params, `4.96 MB` checkpoint (`artifacts/checkpoints/bigru_crf_best_model.pt`, `val_sf_macro_f1 = 0.8889` at epoch 35).
 5. **Text-Only Transformer (`bert`, Owner: Youssef) — `src/idp_analytics/models/transformers/`:**
    - `bert-base-uncased` / `distilbert-base-uncased` with first-subword BIO label alignment (`-100` on continuation subwords) merged back cleanly to word-level BIO tag sequences before calling `evaluate_bio_predictions`.
    - No chunk truncation required on WildReceipt (`max_tokens = 229 <= 512`), though helper should still safely guard `max_length=512` for arbitrary uploads.
@@ -199,7 +200,7 @@ idp-conversational-analytics/
 │       ├── hmm.yaml                # Completed & tuned (min_count: 2, context_words: 3, 0.8154 Micro-F1)
 │       ├── birnn_crf.yaml          # Completed & tuned (hidden_dim: 192, lowercase_words: true, 0.9067 Micro-F1)
 │       ├── bilstm_crf.yaml         # Completed & tuned (hidden_dim: 192, lowercase_words: true, 0.9168 Micro-F1)
-│       ├── bigru_crf.yaml          # Ready for Youssef (batch_size: 16, hidden_dim: 128, split_mode: official)
+│       ├── bigru_crf.yaml          # Completed (hidden_dim: 128, 0.9176 Micro-F1 / 0.8810 SF-Macro-F1)
 │       ├── bert.yaml               # Pending (Phase 3)
 │       └── layoutlmv3.yaml         # Completed (`microsoft/layoutlmv3-base`, 0.9484 Micro-F1 / 0.9118 SF-Macro-F1)
 ├── data/
@@ -253,12 +254,12 @@ idp-conversational-analytics/
 - [x] **Phase 0 — Repo & Infrastructure Bootstrap:** Repository scaffold, `pyproject.toml`, `docker-compose.yml` (PostgreSQL + `analytics_readonly` + ChromaDB), `scripts/init_postgres.sql`, YAML configs, and Pydantic `schemas.py`.
 - [x] **Phase 1 — WildReceipt Migration, EDA & Frozen Data Contract:** Migrated from synthetic FATURA2 (`archive/fatura2-v1`) to official OpenMMLab WildReceipt (`1,014` train / `253` val / `472` official test, `max_tokens = 229`, `25` values-only IOB2 labels in `configs/labels.json`), `download.py`, `bio_converter.py`, `reading_order.py`, `splitter.py`, `pytorch_dataset.py`, `scripts/prepare_data.py`, `reports/wildreceipt_eda_audit.json`, and visual overlays.
 - [ ] **Phase 2 — Ingestion & OCR Pipeline:** Digital PDF parser + OpenCV preprocessor + PaddleOCR/EasyOCR wrapper returning `DocumentTokens` + reading-order stability tests.
-- [ ] **Phase 3 — 6-Model NLP Benchmark (WildReceipt `official` split; 4 of 6 locked on `main`):**
+- [ ] **Phase 3 — 6-Model NLP Benchmark (WildReceipt `official` split; 5 of 6 locked on `main`):**
   - [x] Implement shared `BaseSequenceTagger`, `evaluation/metrics.py`, `HMMTagger`, shared neural stack (`embeddings.py`, `crf.py`, `augmentation.py`, `trainer.py`), `BiRNNCRF`, `BiLSTMCRF`, `BiGRUCRF`, `scripts/train.py`, and `notebooks/02_kaggle_train_seq.ipynb`.
   - [x] Tune & commit **HMM** (`hmm`) on WildReceipt (`official/test`: `Micro-F1: 0.8154`, `SF-Macro-F1: 0.7452`, `Exact Doc Acc: 4.03%`, `48,764` params, `1.29 ms/doc`, `0.19 MB` `artifacts/checkpoints/hmm_best_model.pt`, `context_words=3` lookahead state splitting).
   - [x] Train & commit **BiRNN-CRF** (`birnn_crf`) on Kaggle GPU (`official/test`: `Micro-F1: 0.9067`, `SF-Macro-F1: 0.8694`, `Exact Doc Acc: 12.50%`, `1.02M` (`1,017,308`) params, `14.62 ms/doc`, `3.98 MB` `artifacts/checkpoints/birnn_crf_best_model.pt`).
   - [x] Train & commit **BiLSTM-CRF** (`bilstm_crf`) on Kaggle GPU (`official/test`: `Micro-F1: 0.9168`, `SF-Macro-F1: 0.8802`, `Exact Doc Acc: 15.25%`, `2.39M` (`2,385,884`) params, `13.88 ms/doc`, `9.20 MB` `artifacts/checkpoints/bilstm_crf_best_model.pt`, `val_sf_macro_f1 = 0.8889`).
-  - [ ] Train & commit **BiGRU-CRF** (`bigru_crf`, Owner: Youssef) on Kaggle GPU (`reports/metrics/bigru_crf_official.json`).
+  - [x] Train & commit **BiGRU-CRF** (`bigru_crf`, Owner: Youssef) on Kaggle GPU (`official/test`: `Micro-F1: 0.9176`, `SF-Macro-F1: 0.8810`, `Exact Doc Acc: 14.83%`, `1.27M` (`1,273,820`) params, `4.96 MB` `artifacts/checkpoints/bigru_crf_best_model.pt`).
   - [ ] Implement & train **BERT** (`bert`, Owner: Youssef) on Kaggle GPU via `notebooks/03_kaggle_train_tfm.ipynb` (`reports/metrics/bert_official.json`, host `> 50 MB` weights externally).
   - [x] Implement & train **LayoutLMv3** (`layoutlmv3`, Owner: Haddad) on Kaggle GPU (`official/test`: `Micro-F1: 0.9484`, `SF-Macro-F1: 0.9118`, `Exact Doc Acc: 26.27%`, `126.5M` (`126,544,311`) params, `99.41 ms/doc` on T4 GPU, `482.8 MB` weights stored externally / gitignored).
   - [ ] Rebuild unified `reports/benchmark_summary.{csv,json}` + run Colab OCR-degradation evaluation (`04_colab_ocr_eval.ipynb`).

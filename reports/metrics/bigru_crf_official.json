@@ -1,0 +1,96 @@
+{
+  "model_name": "bigru_crf",
+  "split_name": "test",
+  "split_mode": "official",
+  "num_docs": 472,
+  "micro_precision": 0.911677,
+  "micro_recall": 0.92362,
+  "micro_f1": 0.917609,
+  "macro_f1": 0.881011,
+  "support_filtered_macro_f1": 0.881011,
+  "zero_support_entities": [],
+  "exact_match_doc_accuracy": 0.148305,
+  "avg_latency_ms": 14.1622,
+  "p95_latency_ms": 22.6481,
+  "param_count": 1273820,
+  "checkpoint_size_mb": 4.9565,
+  "per_entity": {
+    "STORE_NAME": {
+      "precision": 0.876866,
+      "recall": 0.795262,
+      "f1": 0.834073,
+      "support": 591
+    },
+    "STORE_ADDR": {
+      "precision": 0.842318,
+      "recall": 0.891583,
+      "f1": 0.866251,
+      "support": 701
+    },
+    "TEL": {
+      "precision": 0.911475,
+      "recall": 0.926667,
+      "f1": 0.919008,
+      "support": 300
+    },
+    "DATE": {
+      "precision": 0.963719,
+      "recall": 0.963719,
+      "f1": 0.963719,
+      "support": 441
+    },
+    "TIME": {
+      "precision": 0.907834,
+      "recall": 0.951691,
+      "f1": 0.929245,
+      "support": 414
+    },
+    "PROD_ITEM": {
+      "precision": 0.928836,
+      "recall": 0.952341,
+      "f1": 0.940441,
+      "support": 2371
+    },
+    "PROD_QUANTITY": {
+      "precision": 0.949309,
+      "recall": 0.95814,
+      "f1": 0.953704,
+      "support": 1505
+    },
+    "PROD_PRICE": {
+      "precision": 0.934699,
+      "recall": 0.967742,
+      "f1": 0.950934,
+      "support": 2263
+    },
+    "SUBTOTAL": {
+      "precision": 0.856322,
+      "recall": 0.807588,
+      "f1": 0.831241,
+      "support": 369
+    },
+    "TAX": {
+      "precision": 0.848,
+      "recall": 0.871233,
+      "f1": 0.859459,
+      "support": 365
+    },
+    "TIPS": {
+      "precision": 0.826087,
+      "recall": 0.655172,
+      "f1": 0.730769,
+      "support": 29
+    },
+    "TOTAL": {
+      "precision": 0.806104,
+      "recall": 0.78087,
+      "f1": 0.793286,
+      "support": 575
+    }
+  },
+  "metadata": {
+    "best_epoch": 35,
+    "best_val_support_filtered_macro_f1": 0.888894,
+    "checkpoint_path": "artifacts\\checkpoints\\bigru_crf_best_model.pt"
+  }
+}
