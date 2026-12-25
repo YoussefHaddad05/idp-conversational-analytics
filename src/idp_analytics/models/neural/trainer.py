@@ -130,10 +130,18 @@ def build_rare_entity_sample_weights(
 class ModelEMA:
     """Exponential moving average tracker for floating-point model parameters."""
 
-    def __init__(self, model: nn.Module, decay: float = 0.995) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        decay: float = 0.995,
+        *,
+        use_warmup: bool = False,
+    ) -> None:
         if not 0.0 < decay < 1.0:
             raise ValueError(f"EMA decay must be in (0.0, 1.0), got {decay}")
         self.decay = float(decay)
+        self.use_warmup = bool(use_warmup)
+        self.num_updates = 0
         self.shadow: dict[str, torch.Tensor] = {
             name: param.detach().clone()
             for name, param in model.named_parameters()
@@ -142,9 +150,15 @@ class ModelEMA:
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
+        self.num_updates += 1
+        eff_decay = (
+            min(self.decay, float(1 + self.num_updates) / float(10 + self.num_updates))
+            if self.use_warmup
+            else self.decay
+        )
         for name, param in model.named_parameters():
             if name in self.shadow:
-                self.shadow[name].mul_(self.decay).add_(param.detach(), alpha=1.0 - self.decay)
+                self.shadow[name].mul_(eff_decay).add_(param.detach(), alpha=1.0 - eff_decay)
 
     @contextmanager
     def apply_to(self, model: nn.Module) -> Iterator[None]:
