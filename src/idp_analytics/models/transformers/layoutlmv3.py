@@ -16,7 +16,9 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from transformers import (
     LayoutLMv3ForTokenClassification,
+    LayoutLMv3ImageProcessor,
     LayoutLMv3Processor,
+    LayoutLMv3TokenizerFast,
 )
 
 from idp_analytics.config import load_dataset_config, resolve_path
@@ -879,7 +881,28 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
         model = LayoutLMv3ForTokenClassification.from_pretrained(ckpt_dir)
         processor = kwargs.get("processor")
         if processor is None:
-            processor = LayoutLMv3Processor.from_pretrained(ckpt_dir, apply_ocr=False)
+            try:
+                processor = LayoutLMv3Processor.from_pretrained(ckpt_dir, apply_ocr=False)
+            except OSError:
+                proc_cfg_path = ckpt_dir / "processor_config.json"
+                if proc_cfg_path.exists():
+                    proc_cfg = json.loads(proc_cfg_path.read_text(encoding="utf-8"))
+                    img_cfg = dict(proc_cfg.get("image_processor", proc_cfg))
+                    img_cfg["apply_ocr"] = False
+                    image_processor = LayoutLMv3ImageProcessor(**img_cfg)
+                    tokenizer = LayoutLMv3TokenizerFast.from_pretrained(ckpt_dir)
+                    processor = LayoutLMv3Processor(
+                        image_processor=image_processor,
+                        tokenizer=tokenizer,
+                    )
+                else:
+                    fallback_name = meta.get("pretrained_model_name")
+                    if not fallback_name:
+                        raise
+                    processor = LayoutLMv3Processor.from_pretrained(
+                        str(fallback_name),
+                        apply_ocr=False,
+                    )
 
         id2label = meta.get("id2label") or {
             str(k): str(v) for k, v in model.config.id2label.items()
