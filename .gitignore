@@ -51,6 +51,9 @@ huggingface_cache/
 !artifacts/checkpoints/
 !artifacts/checkpoints/.gitkeep
 !artifacts/checkpoints/*_best_model.pt
+pytorch_model.bin
+artifacts/checkpoints/layoutlmv3*/
+artifacts/checkpoints/bert*/
 
 # Explicitly track benchmark metric reports
 !reports/

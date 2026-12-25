@@ -20,6 +20,7 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from idp_analytics.config import load_base_config, load_dataset_config, load_yaml
 from idp_analytics.data import (
     InvoiceSequenceDataset,
+    LayoutLMv3RawDataset,
     Vocabulary,
     collate_sequence_batch,
     compute_class_weights,
@@ -42,6 +43,7 @@ from idp_analytics.models.neural.trainer import (
     compute_balanced_class_weights,
     set_seed,
 )
+from idp_analytics.models.transformers.layoutlmv3 import LayoutLMv3Tagger
 
 logger = logging.getLogger(__name__)
 
@@ -330,12 +332,108 @@ def train_hmm(
     return {"test_metrics": report, "metrics_path": str(metrics_path)}
 
 
-# Teammates can register additional runners (`bert`, `layoutlmv3`) here
+def _load_layoutlmv3_records(
+    split_name: str,
+    split_mode: str,
+    limit: int | None = None,
+) -> tuple[list[dict[str, Any]], Path]:
+    ds = LayoutLMv3RawDataset(split_name=split_name, split_mode=split_mode)  # type: ignore[arg-type]
+    df = ds.df.iloc[:limit] if limit is not None else ds.df
+    records: list[dict[str, Any]] = []
+    for _, row in df.iterrows():
+        records.append(
+            {
+                "sample_id": str(row["sample_id"]),
+                "image_path": str(row["image_path"]),
+                "tokens": [str(t) for t in row["tokens"]],
+                "bboxes": [[int(c) for c in box] for box in row["bboxes"]],
+                "bio_tags": [str(tag) for tag in row["bio_tags"]],
+                "label_ids": [int(lid) for lid in row["label_ids"]],
+            }
+        )
+    return records, ds.raw_dir
+
+
+def train_layoutlmv3(
+    cfg: dict[str, Any],
+    *,
+    split_mode: str,
+    output_dir: Path,
+    metrics_dir: Path,
+    max_epochs: int | None,
+    batch_size: int | None,
+    smoke_test: bool,
+    device: str,
+) -> dict[str, Any]:
+    """Fine-tune and evaluate LayoutLMv3 on WildReceipt (`apply_ocr=False`)."""
+    base_cfg = load_base_config()
+    labels_cfg = load_labels_json()
+    m_cfg = cfg["model"]
+    t_cfg = cfg["training"]
+
+    seed = int(t_cfg.get("seed", base_cfg.project.seed))
+    set_seed(seed)
+
+    eff_batch_size = batch_size or int(t_cfg.get("batch_size", 4))
+    eff_epochs = max_epochs or int(t_cfg.get("max_epochs", 20))
+    if smoke_test and max_epochs is None:
+        eff_epochs = 1
+
+    tr_limit = 8 if smoke_test else None
+    eval_limit = 4 if smoke_test else None
+    train_records, raw_dir = _load_layoutlmv3_records("train", split_mode, limit=tr_limit)
+    val_records, _ = _load_layoutlmv3_records("val", split_mode, limit=eval_limit)
+    test_records, _ = _load_layoutlmv3_records("test", split_mode, limit=eval_limit)
+
+    tagger = LayoutLMv3Tagger(
+        pretrained_model_name=str(m_cfg.get("pretrained_model_name", "microsoft/layoutlmv3-base")),
+        num_labels=int(labels_cfg["num_labels"]),
+        id2label=labels_cfg["id2label"],
+        label2id=labels_cfg["label2id"],
+        max_length=int(m_cfg.get("max_length", 512)),
+        stride=int(m_cfg.get("stride", 128)),
+        use_iob2_repair=bool(m_cfg.get("use_iob2_repair", True)),
+    )
+
+    result = tagger.fit(
+        train_records=train_records,
+        val_records=val_records,
+        test_records=test_records,
+        split_mode=split_mode,
+        raw_dir=raw_dir,
+        batch_size=eff_batch_size,
+        grad_accum_steps=1 if smoke_test else int(t_cfg.get("grad_accum_steps", 4)),
+        eval_batch_size=int(t_cfg.get("eval_batch_size", 8)),
+        lr=float(t_cfg.get("lr", 3e-5)),
+        weight_decay=float(t_cfg.get("weight_decay", 0.01)),
+        scheduler_type=str(t_cfg.get("scheduler_type", "linear")),
+        warmup_ratio=float(t_cfg.get("warmup_ratio", 0.1)),
+        max_grad_norm=float(t_cfg.get("max_grad_norm", 1.0)),
+        max_epochs=eff_epochs,
+        min_epochs=1 if smoke_test else int(t_cfg.get("min_epochs", 3)),
+        patience=int(t_cfg.get("patience", 5)),
+        fp16=bool(t_cfg.get("fp16", base_cfg.runtime.use_amp)),
+        cache_features=bool(t_cfg.get("cache_features", True)),
+        device=device,
+        seed=seed,
+        checkpoint_dir=output_dir,
+        metrics_dir=metrics_dir,
+    )
+    build_benchmark_summary(
+        metrics_dir=metrics_dir,
+        out_csv=metrics_dir.parent / "benchmark_summary.csv",
+        out_json=metrics_dir.parent / "benchmark_summary.json",
+    )
+    return result
+
+
+# Teammates can register additional runners (`bert`) here
 MODEL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
     "hmm": train_hmm,
     "birnn_crf": partial(train_recurrent_crf, BiRNNCRF, model_name=BiRNNCRF.MODEL_NAME),
     "bilstm_crf": partial(train_recurrent_crf, BiLSTMCRF, model_name="bilstm_crf"),
     "bigru_crf": partial(train_recurrent_crf, BiGRUCRF, model_name="bigru_crf"),
+    "layoutlmv3": train_layoutlmv3,
 }
 
 DEFAULT_CONFIGS: dict[str, str] = {
@@ -343,6 +441,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "bilstm_crf": "configs/models/bilstm_crf.yaml",
     "birnn_crf": "configs/models/birnn_crf.yaml",
     "hmm": "configs/models/hmm.yaml",
+    "layoutlmv3": "configs/models/layoutlmv3.yaml",
 }
 
 
@@ -380,8 +479,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="auto", help="Runtime device (`auto`, `cpu`, `cuda`).")
     parser.add_argument(
         "--smoke-test",
+        "--smoke",
+        dest="smoke_test",
         action="store_true",
-        help="Run a fast local CPU smoke test on 64 train / 32 val / 32 test invoices.",
+        help="Run a fast local CPU smoke test on a small WildReceipt subset.",
     )
     return parser.parse_args()
 
