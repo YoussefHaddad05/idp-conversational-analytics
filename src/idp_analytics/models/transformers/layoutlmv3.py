@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import logging
 import math
+import statistics
 import time
+from collections import Counter
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from transformers import (
@@ -19,13 +23,20 @@ from transformers import (
     LayoutLMv3ImageProcessor,
     LayoutLMv3Processor,
     LayoutLMv3TokenizerFast,
+    get_cosine_schedule_with_warmup,
+    get_linear_schedule_with_warmup,
 )
 
 from idp_analytics.config import load_dataset_config, resolve_path
 from idp_analytics.data.bio_converter import load_labels_json
 from idp_analytics.evaluation.metrics import evaluate_bio_predictions, save_metrics_report
 from idp_analytics.models.base import BaseSequenceTagger, count_parameters
-from idp_analytics.models.neural.trainer import move_batch_to_device, resolve_device, set_seed
+from idp_analytics.models.neural.trainer import (
+    ModelEMA,
+    move_batch_to_device,
+    resolve_device,
+    set_seed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -336,6 +347,93 @@ def _collate_chunks(batch: Sequence[Mapping[str, torch.Tensor]]) -> dict[str, to
     }
 
 
+def build_layoutlmv3_optimizer_param_groups(
+    model: nn.Module,
+    *,
+    lr: float,
+    weight_decay: float,
+    head_lr_multiplier: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Split parameters into 4 buckets: backbone/head x decay/no-decay."""
+    no_decay = ("bias", "LayerNorm.weight", "LayerNorm.bias")
+    backbone_decay: list[nn.Parameter] = []
+    backbone_no_decay: list[nn.Parameter] = []
+    head_decay: list[nn.Parameter] = []
+    head_no_decay: list[nn.Parameter] = []
+
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        is_head = name.startswith("classifier.") or ".classifier." in name
+        is_no_decay = any(nd in name for nd in no_decay)
+        if is_head and is_no_decay:
+            head_no_decay.append(param)
+        elif is_head:
+            head_decay.append(param)
+        elif is_no_decay:
+            backbone_no_decay.append(param)
+        else:
+            backbone_decay.append(param)
+
+    base_lr = float(lr)
+    head_lr = base_lr * float(head_lr_multiplier)
+    wd = float(weight_decay)
+
+    groups: list[dict[str, Any]] = []
+    for params, group_lr, group_wd in (
+        (backbone_decay, base_lr, wd),
+        (backbone_no_decay, base_lr, 0.0),
+        (head_decay, head_lr, wd),
+        (head_no_decay, head_lr, 0.0),
+    ):
+        if params:
+            groups.append({"params": params, "lr": group_lr, "weight_decay": group_wd})
+    return groups
+
+
+def compute_layoutlmv3_class_weights(
+    label_seqs: Sequence[Sequence[int]],
+    *,
+    num_labels: int,
+    o_label_id: int = 0,
+    power: float = 0.0,
+    max_weight: float = 2.0,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Compute gentle capped entity weights strictly from training token counts."""
+    if num_labels < 1:
+        raise ValueError(f"num_labels must be >= 1, got {num_labels}")
+    if float(max_weight) < 1.0:
+        raise ValueError(f"class_weight_max must be >= 1.0, got {max_weight}")
+
+    weights = torch.ones(num_labels, dtype=torch.float32)
+    if float(power) <= 0.0:
+        return weights
+
+    counts: Counter[int] = Counter()
+    for seq in label_seqs:
+        for raw_id in seq:
+            lid = int(raw_id)
+            if lid == ignore_index or lid < 0 or lid >= num_labels:
+                continue
+            counts[lid] += 1
+
+    entity_counts = [
+        counts[c] for c in range(num_labels) if c != o_label_id and counts[c] > 0
+    ]
+    if not entity_counts:
+        return weights
+
+    median_entity_count = float(statistics.median(entity_counts))
+    for c in range(num_labels):
+        if c == o_label_id or counts[c] <= 0:
+            weights[c] = 1.0
+        else:
+            raw = (median_entity_count / float(counts[c])) ** float(power)
+            weights[c] = min(max(raw, 1.0), float(max_weight))
+    return weights
+
+
 def _compute_checkpoint_size_mb(ckpt_dir: Path) -> float:
     weight_bytes = sum(
         p.stat().st_size
@@ -362,6 +460,12 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
         max_length: int = 512,
         stride: int = 128,
         use_iob2_repair: bool = True,
+        head_lr_multiplier: float = 1.0,
+        lr_scheduler: str = "linear",
+        label_smoothing: float = 0.0,
+        class_weight_power: float = 0.0,
+        class_weight_max: float = 2.0,
+        ema_decay: float = 0.0,
         model: LayoutLMv3ForTokenClassification | None = None,
         processor: Any | None = None,
     ) -> None:
@@ -369,6 +473,14 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
         self.max_length = int(max_length)
         self.stride = int(stride)
         self.use_iob2_repair = bool(use_iob2_repair)
+        if lr_scheduler not in {"linear", "cosine"}:
+            raise ValueError(f"Unsupported lr_scheduler: {lr_scheduler!r}")
+        self.head_lr_multiplier = float(head_lr_multiplier)
+        self.lr_scheduler = str(lr_scheduler)
+        self.label_smoothing = float(label_smoothing)
+        self.class_weight_power = float(class_weight_power)
+        self.class_weight_max = float(class_weight_max)
+        self.ema_decay = float(ema_decay)
 
         if id2label is None or label2id is None:
             labels_cfg = load_labels_json()
@@ -623,9 +735,15 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
         grad_accum_steps: int = 4,
         eval_batch_size: int = 8,
         lr: float = 3e-5,
+        head_lr_multiplier: float | None = None,
         weight_decay: float = 0.01,
-        scheduler_type: str = "linear",
+        scheduler_type: str | None = None,
+        lr_scheduler: str | None = None,
         warmup_ratio: float = 0.1,
+        label_smoothing: float | None = None,
+        class_weight_power: float | None = None,
+        class_weight_max: float | None = None,
+        ema_decay: float | None = None,
         max_grad_norm: float = 1.0,
         max_epochs: int = 20,
         min_epochs: int = 3,
@@ -641,6 +759,27 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
         set_seed(seed)
         target_device = resolve_device(device)
         self.model.to(target_device)
+
+        eff_head_mult = (
+            float(head_lr_multiplier)
+            if head_lr_multiplier is not None
+            else self.head_lr_multiplier
+        )
+        eff_scheduler = str(lr_scheduler or scheduler_type or self.lr_scheduler)
+        if eff_scheduler not in {"linear", "cosine"}:
+            raise ValueError(f"Unsupported lr_scheduler: {eff_scheduler!r}")
+        eff_label_smoothing = (
+            float(label_smoothing) if label_smoothing is not None else self.label_smoothing
+        )
+        eff_cw_power = (
+            float(class_weight_power)
+            if class_weight_power is not None
+            else self.class_weight_power
+        )
+        eff_cw_max = (
+            float(class_weight_max) if class_weight_max is not None else self.class_weight_max
+        )
+        eff_ema_decay = float(ema_decay) if ema_decay is not None else self.ema_decay
 
         use_amp = bool(fp16 and target_device.type == "cuda")
         scaler = torch.amp.GradScaler("cuda") if use_amp else None
@@ -660,25 +799,24 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
             collate_fn=_collate_chunks,
         )
 
-        no_decay = ("bias", "LayerNorm.weight", "LayerNorm.bias")
-        grouped_params = [
-            {
-                "params": [
-                    p
-                    for n, p in self.model.named_parameters()
-                    if p.requires_grad and not any(nd in n for nd in no_decay)
-                ],
-                "weight_decay": float(weight_decay),
-            },
-            {
-                "params": [
-                    p
-                    for n, p in self.model.named_parameters()
-                    if p.requires_grad and any(nd in n for nd in no_decay)
-                ],
-                "weight_decay": 0.0,
-            },
-        ]
+        class_weights_device: torch.Tensor | None = None
+        if eff_cw_power > 0.0:
+            train_label_seqs = [sample["labels"].tolist() for sample in train_ds.samples]
+            cw = compute_layoutlmv3_class_weights(
+                train_label_seqs,
+                num_labels=self.num_labels,
+                o_label_id=self._label2id.get("O", 0),
+                power=eff_cw_power,
+                max_weight=eff_cw_max,
+            )
+            class_weights_device = cw.to(target_device)
+
+        grouped_params = build_layoutlmv3_optimizer_param_groups(
+            self.model,
+            lr=float(lr),
+            weight_decay=float(weight_decay),
+            head_lr_multiplier=eff_head_mult,
+        )
         optimizer = torch.optim.AdamW(grouped_params, lr=float(lr))
 
         eff_accum = max(1, int(grad_accum_steps))
@@ -686,16 +824,20 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
         total_steps = max(1, steps_per_epoch * int(max_epochs))
         warmup_steps = int(total_steps * float(warmup_ratio))
 
-        def lr_lambda(step: int) -> float:
-            if warmup_steps > 0 and step < warmup_steps:
-                return float(step + 1) / float(warmup_steps)
-            denom = max(1, total_steps - warmup_steps)
-            progress = min(1.0, float(step - warmup_steps) / float(denom))
-            if scheduler_type == "cosine":
-                return max(0.0, 0.5 * (1.0 + math.cos(math.pi * progress)))
-            return max(0.0, 1.0 - progress)
+        if eff_scheduler == "cosine":
+            scheduler = get_cosine_schedule_with_warmup(
+                optimizer,
+                num_warmup_steps=warmup_steps,
+                num_training_steps=total_steps,
+            )
+        else:
+            scheduler = get_linear_schedule_with_warmup(
+                optimizer,
+                num_warmup_steps=warmup_steps,
+                num_training_steps=total_steps,
+            )
 
-        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+        ema = ModelEMA(self.model, decay=eff_ema_decay) if eff_ema_decay > 0.0 else None
 
         ckpt_dir = resolve_path(checkpoint_dir) / self.MODEL_NAME
         best_score = -1.0
@@ -716,10 +858,22 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
 
                 if use_amp and scaler is not None:
                     with torch.amp.autocast("cuda"):
-                        out = self.model(**batch)
-                        loss = out.loss / float(eff_accum)
+                        outputs = self.model(
+                            input_ids=batch["input_ids"],
+                            attention_mask=batch["attention_mask"],
+                            bbox=batch["bbox"],
+                            pixel_values=batch["pixel_values"],
+                        )
+                        loss_raw = F.cross_entropy(
+                            outputs.logits.float().view(-1, self.num_labels),
+                            batch["labels"].view(-1),
+                            weight=class_weights_device,
+                            ignore_index=-100,
+                            label_smoothing=eff_label_smoothing,
+                        )
+                        loss = loss_raw / float(eff_accum)
                     scaler.scale(loss).backward()
-                    total_loss += float(out.loss.detach().item())
+                    total_loss += float(loss_raw.detach().item())
                     num_batches += 1
                     if is_accum_boundary:
                         scaler.unscale_(optimizer)
@@ -730,37 +884,55 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
                         optimizer.zero_grad(set_to_none=True)
                         if scaler.get_scale() >= prev_scale:
                             scheduler.step()
+                            if ema is not None:
+                                ema.update(self.model)
                 else:
-                    out = self.model(**batch)
-                    loss = out.loss / float(eff_accum)
+                    outputs = self.model(
+                        input_ids=batch["input_ids"],
+                        attention_mask=batch["attention_mask"],
+                        bbox=batch["bbox"],
+                        pixel_values=batch["pixel_values"],
+                    )
+                    loss_raw = F.cross_entropy(
+                        outputs.logits.float().view(-1, self.num_labels),
+                        batch["labels"].view(-1),
+                        weight=class_weights_device,
+                        ignore_index=-100,
+                        label_smoothing=eff_label_smoothing,
+                    )
+                    loss = loss_raw / float(eff_accum)
                     loss.backward()
-                    total_loss += float(out.loss.detach().item())
+                    total_loss += float(loss_raw.detach().item())
                     num_batches += 1
                     if is_accum_boundary:
                         nn.utils.clip_grad_norm_(self.model.parameters(), float(max_grad_norm))
                         optimizer.step()
                         optimizer.zero_grad(set_to_none=True)
                         scheduler.step()
+                        if ema is not None:
+                            ema.update(self.model)
 
             avg_loss = total_loss / max(1, num_batches)
-            val_metrics = self._evaluate_records(
-                val_records,
-                split_name="val",
-                split_mode=split_mode,
-                device=target_device,
-                batch_size=eval_batch_size,
-                raw_dir=raw_dir,
-            )
-            val_score = float(val_metrics["support_filtered_macro_f1"])
+            eval_ctx = ema.apply_to(self.model) if ema is not None else nullcontext()
+            with eval_ctx:
+                val_metrics = self._evaluate_records(
+                    val_records,
+                    split_name="val",
+                    split_mode=split_mode,
+                    device=target_device,
+                    batch_size=eval_batch_size,
+                    raw_dir=raw_dir,
+                )
+                val_score = float(val_metrics["support_filtered_macro_f1"])
 
-            if val_score > best_score:
-                best_score = val_score
-                best_epoch = epoch
-                best_val_metrics = val_metrics
-                epochs_no_improve = 0
-                self.save(ckpt_dir)
-            else:
-                epochs_no_improve += 1
+                if val_score > best_score:
+                    best_score = val_score
+                    best_epoch = epoch
+                    best_val_metrics = val_metrics
+                    epochs_no_improve = 0
+                    self.save(ckpt_dir)
+                else:
+                    epochs_no_improve += 1
 
             logger.info(
                 "Epoch %02d/%02d | train_loss=%.4f | val_micro_f1=%.4f | "
@@ -855,6 +1027,12 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
             "max_length": self.max_length,
             "stride": self.stride,
             "use_iob2_repair": self.use_iob2_repair,
+            "head_lr_multiplier": self.head_lr_multiplier,
+            "lr_scheduler": self.lr_scheduler,
+            "label_smoothing": self.label_smoothing,
+            "class_weight_power": self.class_weight_power,
+            "class_weight_max": self.class_weight_max,
+            "ema_decay": self.ema_decay,
             "id2label": self._id2label,
             "label2id": self._label2id,
         }
@@ -919,6 +1097,12 @@ class LayoutLMv3Tagger(BaseSequenceTagger):
             max_length=int(meta.get("max_length", 512)),
             stride=int(meta.get("stride", 128)),
             use_iob2_repair=bool(meta.get("use_iob2_repair", True)),
+            head_lr_multiplier=float(meta.get("head_lr_multiplier", 1.0)),
+            lr_scheduler=str(meta.get("lr_scheduler", "linear")),
+            label_smoothing=float(meta.get("label_smoothing", 0.0)),
+            class_weight_power=float(meta.get("class_weight_power", 0.0)),
+            class_weight_max=float(meta.get("class_weight_max", 2.0)),
+            ema_decay=float(meta.get("ema_decay", 0.0)),
             model=model,
             processor=processor,
         )

@@ -14,8 +14,10 @@ from idp_analytics.data.bio_converter import load_labels_json
 from idp_analytics.models.transformers.layoutlmv3 import (
     LayoutLMv3Tagger,
     align_word_labels_to_subwords,
+    build_layoutlmv3_optimizer_param_groups,
     clamp_bbox,
     clamp_bboxes,
+    compute_layoutlmv3_class_weights,
     load_rgb_image,
     repair_iob2_sequence,
 )
@@ -275,6 +277,126 @@ def test_layoutlmv3_fit_predict_chunking_and_save_load_roundtrip(tmp_path: Path)
         ckpt_dir,
         device="cpu",
         processor=tagger.processor,
+    )
+    preds_after = reloaded.predict(
+        [r["tokens"] for r in records],
+        bboxes=[r["bboxes"] for r in records],
+        image_paths=[r["image_path"] for r in records],
+        device="cpu",
+    )
+    assert preds_after == preds_before
+
+
+@pytest.mark.unit
+def test_layoutlmv3_v2_param_groups_class_weights_and_ema_roundtrip(tmp_path: Path) -> None:
+    tagger = _tiny_tagger(max_length=12, stride=4)
+    tagger.head_lr_multiplier = 5.0
+    tagger.lr_scheduler = "cosine"
+    tagger.label_smoothing = 0.05
+    tagger.class_weight_power = 0.35
+    tagger.class_weight_max = 2.0
+    tagger.ema_decay = 0.995
+
+    # 1. Verify 4 differential optimizer parameter groups and expected LRs / decays
+    groups = build_layoutlmv3_optimizer_param_groups(
+        tagger.model,
+        lr=4e-5,
+        weight_decay=0.02,
+        head_lr_multiplier=5.0,
+    )
+    assert len(groups) == 4
+    lr_wd_pairs = {(round(g["lr"], 8), round(g["weight_decay"], 4)) for g in groups}
+    assert lr_wd_pairs == {
+        (round(4e-5, 8), 0.02),
+        (round(4e-5, 8), 0.0),
+        (round(2e-4, 8), 0.02),
+        (round(2e-4, 8), 0.0),
+    }
+
+    # 2. Verify train-only capped class weights ("O"=1.0, rare clipped to [1.0, 2.0], safe on unseen)
+    # Counts: O=20, label 1=10, label 3=10, label 21 (rare TIPS)=1; other entity IDs unseen (0)
+    fake_labels = [[-100] + [0] * 20 + [1] * 10 + [3] * 10 + [21]]
+    cw = compute_layoutlmv3_class_weights(
+        fake_labels,
+        num_labels=25,
+        o_label_id=0,
+        power=0.35,
+        max_weight=2.0,
+    )
+    assert cw.dtype == torch.float32
+    assert cw.shape == (25,)
+    assert cw[0].item() == pytest.approx(1.0)
+    assert cw[1].item() == pytest.approx(1.0)
+    assert cw[21].item() == pytest.approx(2.0)  # (10 / 1)^0.35 = 2.2387 -> clipped to 2.0
+    assert cw[2].item() == pytest.approx(1.0)  # unseen class stays 1.0
+    assert torch.isfinite(cw).all()
+
+    # Empty/all-ignored labels must not crash
+    empty_cw = compute_layoutlmv3_class_weights([[-100, -100]], num_labels=25, power=0.35)
+    assert torch.equal(empty_cw, torch.ones(25, dtype=torch.float32))
+
+    # 3. Verify v2 training step with cosine + label_smoothing + class_weights + EMA + roundtrip
+    img_a = tmp_path / "a.png"
+    Image.new("RGB", (32, 32), color="white").save(img_a)
+    records = [
+        {
+            "sample_id": "doc_0",
+            "image_path": str(img_a),
+            "tokens": ["WALMART", "TAX", "$1.20"],
+            "bboxes": [[10, 10, 100, 40], [10, 50, 80, 70], [100, 50, 200, 70]],
+            "bio_tags": ["B-STORE_NAME", "O", "B-TAX"],
+            "label_ids": [1, 0, 19],
+        },
+        {
+            "sample_id": "doc_1",
+            "image_path": str(img_a),
+            "tokens": ["TIP", "$2.00", "TOTAL", "$10.00"],
+            "bboxes": [[10, 10, 80, 30], [100, 10, 180, 30], [10, 50, 80, 70], [100, 50, 190, 70]],
+            "bio_tags": ["O", "B-TIPS", "O", "B-TOTAL"],
+            "label_ids": [0, 21, 0, 23],
+        },
+    ]
+
+    result = tagger.fit(
+        train_records=records,
+        val_records=records,
+        test_records=records,
+        split_mode="official",
+        batch_size=2,
+        grad_accum_steps=1,
+        eval_batch_size=2,
+        lr=4e-5,
+        head_lr_multiplier=5.0,
+        weight_decay=0.02,
+        lr_scheduler="cosine",
+        label_smoothing=0.05,
+        class_weight_power=0.35,
+        class_weight_max=2.0,
+        ema_decay=0.995,
+        max_epochs=2,
+        min_epochs=2,
+        patience=2,
+        fp16=False,
+        device="cpu",
+        checkpoint_dir=tmp_path / "ckpts_v2",
+        metrics_dir=tmp_path / "metrics_v2",
+    )
+    ckpt_dir = Path(result["checkpoint_path"])
+    assert result["test_metrics"]["num_docs"] == 2
+
+    reloaded = LayoutLMv3Tagger.load(ckpt_dir, device="cpu", processor=tagger.processor)
+    assert reloaded.head_lr_multiplier == pytest.approx(5.0)
+    assert reloaded.lr_scheduler == "cosine"
+    assert reloaded.label_smoothing == pytest.approx(0.05)
+    assert reloaded.class_weight_power == pytest.approx(0.35)
+    assert reloaded.class_weight_max == pytest.approx(2.0)
+    assert reloaded.ema_decay == pytest.approx(0.995)
+
+    preds_before = tagger.predict(
+        [r["tokens"] for r in records],
+        bboxes=[r["bboxes"] for r in records],
+        image_paths=[r["image_path"] for r in records],
+        device="cpu",
     )
     preds_after = reloaded.predict(
         [r["tokens"] for r in records],

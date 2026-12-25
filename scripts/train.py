@@ -385,6 +385,22 @@ def train_layoutlmv3(
     val_records, _ = _load_layoutlmv3_records("val", split_mode, limit=eval_limit)
     test_records, _ = _load_layoutlmv3_records("test", split_mode, limit=eval_limit)
 
+    head_lr_multiplier = float(
+        t_cfg.get("head_lr_multiplier", m_cfg.get("head_lr_multiplier", 1.0))
+    )
+    lr_scheduler = str(
+        t_cfg.get(
+            "lr_scheduler",
+            t_cfg.get("scheduler_type", m_cfg.get("lr_scheduler", "linear")),
+        )
+    )
+    label_smoothing = float(t_cfg.get("label_smoothing", m_cfg.get("label_smoothing", 0.0)))
+    class_weight_power = float(
+        t_cfg.get("class_weight_power", m_cfg.get("class_weight_power", 0.0))
+    )
+    class_weight_max = float(t_cfg.get("class_weight_max", m_cfg.get("class_weight_max", 2.0)))
+    ema_decay = float(t_cfg.get("ema_decay", m_cfg.get("ema_decay", 0.0)))
+
     tagger = LayoutLMv3Tagger(
         pretrained_model_name=str(m_cfg.get("pretrained_model_name", "microsoft/layoutlmv3-base")),
         num_labels=int(labels_cfg["num_labels"]),
@@ -393,6 +409,12 @@ def train_layoutlmv3(
         max_length=int(m_cfg.get("max_length", 512)),
         stride=int(m_cfg.get("stride", 128)),
         use_iob2_repair=bool(m_cfg.get("use_iob2_repair", True)),
+        head_lr_multiplier=head_lr_multiplier,
+        lr_scheduler=lr_scheduler,
+        label_smoothing=label_smoothing,
+        class_weight_power=class_weight_power,
+        class_weight_max=class_weight_max,
+        ema_decay=ema_decay,
     )
 
     result = tagger.fit(
@@ -405,9 +427,14 @@ def train_layoutlmv3(
         grad_accum_steps=1 if smoke_test else int(t_cfg.get("grad_accum_steps", 4)),
         eval_batch_size=int(t_cfg.get("eval_batch_size", 8)),
         lr=float(t_cfg.get("lr", 3e-5)),
+        head_lr_multiplier=head_lr_multiplier,
         weight_decay=float(t_cfg.get("weight_decay", 0.01)),
-        scheduler_type=str(t_cfg.get("scheduler_type", "linear")),
+        lr_scheduler=lr_scheduler,
         warmup_ratio=float(t_cfg.get("warmup_ratio", 0.1)),
+        label_smoothing=label_smoothing,
+        class_weight_power=class_weight_power,
+        class_weight_max=class_weight_max,
+        ema_decay=ema_decay,
         max_grad_norm=float(t_cfg.get("max_grad_norm", 1.0)),
         max_epochs=eff_epochs,
         min_epochs=1 if smoke_test else int(t_cfg.get("min_epochs", 3)),
