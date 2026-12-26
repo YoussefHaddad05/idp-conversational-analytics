@@ -486,6 +486,40 @@ def test_ask_chat_cli_json_and_error_handling(
     with pytest.raises(SystemExit) as exc_info:
         ask_chat_cli.main()
     assert "LLM_API_KEY missing" in str(exc_info.value)
+
+    # Response with non-null error in --json mode still exits non-zero cleanly
+    err_llm = MockLLMClient(
+        [
+            {
+                "intent": "analytical",
+                "confidence": 0.99,
+                "reasoning": "Count",
+                "requires_chart": False,
+                "sql_subquery_hint": "Count docs",
+                "semantic_subquery_hint": None,
+            },
+            {"sql": "SELECT nonexistent_column FROM documents"},
+            {"sql": "SELECT nonexistent_column FROM documents"},
+            {"sql": "SELECT nonexistent_column FROM documents"},
+            {"sql": "SELECT nonexistent_column FROM documents"},
+        ]
+    )
+    err_pipe = ConversationalAnalyticsPipeline(
+        llm_client=err_llm,
+        sql_engine=TextToSQLEngine(llm_client=err_llm, engine=engine),
+        persist_chat=False,
+    )
+    monkeypatch.setattr(
+        ask_chat_cli.ConversationalAnalyticsPipeline,
+        "from_settings",
+        classmethod(lambda cls, **kw: err_pipe),  # noqa: ARG005
+    )
+    monkeypatch.setattr(sys, "argv", ["ask_chat.py", "--question", "Fail?", "--json"])
+    with pytest.raises(SystemExit) as exc_err:
+        ask_chat_cli.main()
+    assert exc_err.value.code == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["error"]
     assert r1.doc_id
     engine.dispose()
 

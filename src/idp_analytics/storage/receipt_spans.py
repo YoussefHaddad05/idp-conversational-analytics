@@ -25,8 +25,44 @@ FIELDS = frozenset(
         "TOTAL",
     ]
 )
-CURRENCIES = {"$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY", "₹": "INR"}
-CURRENCY_RE = re.compile(r"USD|EUR|GBP|CAD|AUD|INR|JPY|MYR|SGD|HKD|[$€£¥₹]", re.I)
+CURRENCIES = {
+    "$": "USD",
+    "US$": "USD",
+    "€": "EUR",
+    "£": "GBP",
+    "¥": "JPY",
+    "₹": "INR",
+    "฿": "THB",
+    "₫": "VND",
+    "RM": "MYR",
+    "RP": "IDR",
+    "EC$": "XCD",
+    "S$": "SGD",
+    "C$": "CAD",
+    "CAD$": "CAD",
+    "A$": "AUD",
+    "AUD$": "AUD",
+}
+_ISO_CURRENCIES = (
+    "USD|EUR|GBP|CAD|AUD|INR|JPY|MYR|SGD|HKD|IDR|VND|THB|AED|CHF|XCD"
+)
+_SYMBOL_PREFIX_CURRENCIES = r"EC\$|US\$|CAD\$|AUD\$|C\$|A\$|S\$|[$€£¥₹฿₫]"
+CURRENCY_RE = re.compile(
+    rf"(?:{_SYMBOL_PREFIX_CURRENCIES}"
+    rf"|(?<![A-Za-z])(?:{_ISO_CURRENCIES})(?![A-Za-z])"
+    rf"|(?<=\d)(?:{_ISO_CURRENCIES})(?![A-Za-z])"
+    rf"|(?<![A-Za-z])(?:RM|Rp)(?=\s*(?:[$€£¥₹฿₫+\-*]|\d|[.,]\d))"
+    rf"|(?<=\d)\s*(?:RM|Rp)(?![A-Za-z]))",
+    re.I,
+)
+_EDGE_CURRENCIES_START_RE = re.compile(
+    rf"^(?:{_SYMBOL_PREFIX_CURRENCIES}|(?<![A-Za-z])(?:{_ISO_CURRENCIES}|RM|Rp)(?=\s*(?:[$€£¥₹฿₫+\-*]|\d|[.,])))+\s*",
+    re.I,
+)
+_EDGE_CURRENCIES_END_RE = re.compile(
+    rf"\s*(?:{_SYMBOL_PREFIX_CURRENCIES}|(?<=[\d\s])(?:{_ISO_CURRENCIES}|RM|Rp)(?![A-Za-z]))+$",
+    re.I,
+)
 CENT = Decimal("0.01")
 
 
@@ -44,31 +80,75 @@ class Span(BaseModel):
     merged: bool = False
 
 
-def parse_amount(text: str) -> Decimal | None:
+def extract_currency_codes(text: str) -> list[str]:
+    """Return normalized ISO currency codes detected in an amount string."""
+    codes: list[str] = []
+    for raw in CURRENCY_RE.findall(text):
+        key = raw.strip().upper()
+        codes.append(CURRENCIES.get(key, key))
+    return codes
+
+
+def parse_amount(text: str, *, currency: str | None = None) -> Decimal | None:
     """Reject ambiguous extra text, rates, invalid grouping and NUMERIC overflow."""
     value = text.strip()
     if not value or "%" in value:
         return None
+
+    # Allow '*' tax/total markers outside amounts without touching interior operators
+    value = value.strip("* \t")
+    if not value:
+        return None
+
     negative = value.startswith("(") and value.endswith(")")
     if negative:
         value = value[1:-1].strip()
+
+    sign_prefix = ""
+    if not negative and value[:1] in {"+", "-"} and (len(value) > 1 and not value[1].isdigit() and value[1] != "."):
+        sign_prefix = value[0]
+        value = value[1:].strip()
+
+    token_codes = extract_currency_codes(value)
+    eff_currency = token_codes[0] if len(set(token_codes)) == 1 else currency
+
     # Only strip currencies at the edges. Never join two independent numbers.
-    value = re.sub(
-        rf"^(?:{CURRENCY_RE.pattern})+\s*|\s*(?:{CURRENCY_RE.pattern})+$", "", value, flags=re.I
-    ).strip()
+    prev = None
+    while prev != value:
+        prev = value
+        value = _EDGE_CURRENCIES_START_RE.sub("", value).strip()
+        value = _EDGE_CURRENCIES_END_RE.sub("", value).strip()
+    value = value.strip("* \t")
+    if sign_prefix and value and value[0] not in {"+", "-"}:
+        value = f"{sign_prefix}{value}"
+
     value = re.sub(r"\s*([.,])\s*", r"\1", value)
     if negative and value.startswith(("+", "-")):
         return None
-    if re.fullmatch(r"[+-]?(?:\d{1,3}(?:\.\d{3})+|\d*),\d{1,2}", value):
+
+    keep_precision = False
+    if re.fullmatch(
+        r"[+-]?(?:\d{1,3}(?:\.\d{3}){2,})(?:,\d{1,2})?", value
+    ) or re.fullmatch(r"[+-]?(?:\d{1,3}(?:\.\d{3})+|\d*),\d{1,2}", value):
         value = value.replace(".", "").replace(",", ".")
+    elif (
+        eff_currency in {"IDR", "VND"}
+        and re.fullmatch(r"[+-]?\d{1,3}\.\d{3}", value)
+    ):
+        value = value.replace(".", "")
     elif re.fullmatch(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?|[+-]?\.\d{1,2}", value):
         value = value.replace(",", "")
+    elif re.fullmatch(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{3}|[+-]?\.\d{3}", value):
+        value = value.replace(",", "")
+        keep_precision = True
     else:
         return None
+
     amount = Decimal(value)
     if amount.copy_abs() >= 10**10:
         return None
-    return (-amount if negative else amount).quantize(CENT)
+    signed = -amount if negative else amount
+    return signed if keep_precision else signed.quantize(CENT)
 
 
 def same_row(a, b) -> bool:
@@ -144,7 +224,18 @@ def merged_amounts(spans):
         )
 
 
-def pair_items(spans, flags):
+def _parse_quantity(raw: str) -> Decimal | None:
+    cleaned = raw.strip().strip("xX×@*").strip()
+    if not cleaned:
+        return None
+    if re.fullmatch(r"[+-]?\d{1,9},\d{1,3}", cleaned):
+        cleaned = cleaned.replace(",", ".")
+    elif not re.fullmatch(r"[+-]?\d{1,9}(?:\.\d{1,3})?", cleaned):
+        return None
+    return Decimal(cleaned)
+
+
+def pair_items(spans, flags, *, currency: str | None = None):
     """Assign each price/quantity once to its closest matching product row."""
     from idp_analytics.schemas import ExtractedLineItem
 
@@ -182,12 +273,15 @@ def pair_items(spans, flags):
     items = []
     for item, row in zip(products, rows, strict=True):
         row.sort(key=lambda s: s.box[0] if s.box else s.start)
-        prices = [parse_amount(s.text) for s in row if s.field == "PROD_PRICE"]
-        quantities = [s.text.strip(" xX×") for s in row if s.field == "PROD_QUANTITY"]
+        prices = [
+            parse_amount(s.text, currency=currency) for s in row if s.field == "PROD_PRICE"
+        ]
+        raw_qtys = [s.text for s in row if s.field == "PROD_QUANTITY"]
         qty = None
-        if quantities:
-            if len(quantities) == 1 and re.fullmatch(r"\d{1,9}(?:\.\d{1,3})?", quantities[0]):
-                qty = Decimal(quantities[0])
+        if raw_qtys:
+            parsed_qty = _parse_quantity(raw_qtys[0]) if len(raw_qtys) == 1 else None
+            if parsed_qty is not None:
+                qty = parsed_qty
             else:
                 flags.add("INVALID_QUANTITY")
         unit = prices[0] if len(prices) == 2 else None

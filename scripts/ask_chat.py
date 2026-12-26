@@ -78,27 +78,26 @@ def main() -> None:
 
     if args.as_json:
         print(json.dumps(resp.model_dump(mode="json"), indent=2))
-        return
-
-    print(f"\nSession   : {resp.session_id}")
-    print(f"Intent    : {resp.intent} (confidence={resp.route.confidence:.2f})")
-    if resp.llm_model:
-        print(f"Model     : {resp.llm_model}")
-    if resp.generated_sql:
-        print(f"SQL       : {resp.generated_sql}")
-    if resp.chart_spec is not None:
-        print(
-            f"Chart     : {resp.chart_spec.chart_type} "
-            f"(x={resp.chart_spec.x_column}, y={resp.chart_spec.y_columns})"
-        )
-    print(f"\nAnswer:\n{resp.answer}\n")
-    if resp.citations:
-        print(f"Citations ({len(resp.citations)}):")
-        for idx, c in enumerate(resp.citations[:5], start=1):
+    else:
+        print(f"\nSession   : {resp.session_id}")
+        print(f"Intent    : {resp.intent} (confidence={resp.route.confidence:.2f})")
+        if resp.llm_model:
+            print(f"Model     : {resp.llm_model}")
+        if resp.generated_sql:
+            print(f"SQL       : {resp.generated_sql}")
+        if resp.chart_spec is not None:
             print(
-                f"  [{idx}] doc_id={c.doc_id} | sample_id={c.sample_id} | "
-                f"seller={c.seller_name} | source={c.source_type}"
+                f"Chart     : {resp.chart_spec.chart_type} "
+                f"(x={resp.chart_spec.x_column}, y={resp.chart_spec.y_columns})"
             )
+        print(f"\nAnswer:\n{resp.answer}\n")
+        if resp.citations:
+            print(f"Citations ({len(resp.citations)}):")
+            for idx, c in enumerate(resp.citations[:5], start=1):
+                print(
+                    f"  [{idx}] doc_id={c.doc_id} | sample_id={c.sample_id} | "
+                    f"seller={c.seller_name} | source={c.source_type}"
+                )
     if resp.error:
         raise SystemExit(1)
 
