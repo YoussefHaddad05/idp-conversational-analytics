@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Sequence
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from idp_analytics.analytics.charts import build_chart_spec
-from idp_analytics.analytics.llm_client import LLMClient, create_llm_client
+from idp_analytics.analytics.llm_client import LLMClient, MissingAPIKeyError, create_llm_client
 from idp_analytics.analytics.rag import (
     RAGResult,
     RAGRetriever,
@@ -29,6 +30,8 @@ from idp_analytics.schemas import (
 )
 from idp_analytics.storage.chroma.store import ChromaVectorStore, RetrievedChunk
 from idp_analytics.storage.postgres.chat_repository import ChatRepository
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_llm_label(llm_client: LLMClient | None) -> str | None:
@@ -262,10 +265,18 @@ class ConversationalAnalyticsPipeline:
             if self.rag_retriever is None:
                 raise RuntimeError("Semantic route requires a configured `rag_retriever`.")
             sem_q = _with_history_context(route.semantic_subquery_hint or req.question, history)
-            chunks = self.rag_retriever.retrieve(sem_q, top_k=req.top_k)
-            rag_result = _build_rag_result(sem_q, chunks)
-            citations = _chunks_to_citations(chunks, source_type="rag")
-            retrieved_doc_ids = [c.doc_id for c in citations]
+            try:
+                chunks = self.rag_retriever.retrieve(sem_q, top_k=req.top_k)
+                rag_result = _build_rag_result(sem_q, chunks)
+                citations = _chunks_to_citations(chunks, source_type="rag")
+                retrieved_doc_ids = [c.doc_id for c in citations]
+            except MissingAPIKeyError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Semantic ChromaDB retrieval failed (%s: %s).", type(exc).__name__, exc
+                )
+                error_msg = f"Semantic retrieval unavailable: {exc}"
 
         else:  # hybrid
             if self.sql_engine is None:
@@ -284,13 +295,22 @@ class ConversationalAnalyticsPipeline:
                     history,
                 )
                 doc_filter = sql_result.doc_ids[:50] if sql_result.doc_ids else None
-                chunks = self.rag_retriever.retrieve(
-                    sem_q,
-                    top_k=req.top_k,
-                    doc_ids=doc_filter,
-                )
-                rag_result = _build_rag_result(sem_q, chunks)
-                citations = _chunks_to_citations(chunks, source_type="hybrid")
+                try:
+                    chunks = self.rag_retriever.retrieve(
+                        sem_q,
+                        top_k=req.top_k,
+                        doc_ids=doc_filter,
+                    )
+                    rag_result = _build_rag_result(sem_q, chunks)
+                    citations = _chunks_to_citations(chunks, source_type="hybrid")
+                except MissingAPIKeyError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Hybrid ChromaDB retrieval failed (%s: %s).", type(exc).__name__, exc
+                    )
+                    rag_err = f"RAG context retrieval unavailable: {exc}"
+                    error_msg = f"{error_msg}; {rag_err}" if error_msg else rag_err
 
             rag_ids = {c.doc_id for c in citations}
             citations.extend(
@@ -304,14 +324,17 @@ class ConversationalAnalyticsPipeline:
                 dict.fromkeys([*sql_result.doc_ids, *(c.doc_id for c in citations)])
             )
 
-        answer = self.summarizer.summarize(
-            question=req.question,
-            intent=route.intent,
-            sql_result=sql_result,
-            chart_spec=chart_spec,
-            rag_result=rag_result,
-            history=history,
-        )
+        if route.intent == "semantic" and error_msg is not None:
+            answer = f"Semantic search is currently unavailable ({error_msg}). Please try again later."
+        else:
+            answer = self.summarizer.summarize(
+                question=req.question,
+                intent=route.intent,
+                sql_result=sql_result,
+                chart_spec=chart_spec,
+                rag_result=rag_result,
+                history=history,
+            )
 
         generated_sql = sql_result.sql if (sql_result is not None and req.include_sql) else None
         saved_msg_id: str | None = None

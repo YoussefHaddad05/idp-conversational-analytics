@@ -624,6 +624,19 @@ def test_chart_more_corner_cases_gemini_temp_and_cli_exits(
     assert _should_omit_gemini_temperature("gemini-helium") is True
     assert _should_omit_gemini_temperature("gemini-3.1-flash-lite") is False
 
+    # 3b. ID-only SQL results suppress empty table ChartSpec and ILIKE wildcard prompt guidance
+    id_only = SQLQueryResult(
+        columns=["doc_id", "sample_id"],
+        rows=[
+            {"doc_id": "abc", "sample_id": "train_0001"},
+            {"doc_id": "def", "sample_id": "train_0002"},
+        ],
+        row_count=2,
+        doc_ids=["abc", "def"],
+    )
+    assert build_chart_spec("List matching doc ids", id_only) is None
+    assert "%Shell%Canada%" in get_analytics_schema_prompt()
+
     # 4. CLI exits non-zero cleanly on SQLValidationError and on exhausted ask() error
     import scripts.ask_sql as ask_sql_cli
 

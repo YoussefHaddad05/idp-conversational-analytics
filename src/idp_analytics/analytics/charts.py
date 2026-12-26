@@ -115,6 +115,9 @@ def build_chart_spec(
         else:
             cat_cols.append(col)
 
+    if not time_cols and not num_cols and not cat_cols:
+        return None
+
     title = _make_title(question, None, num_cols)
 
     # Single-row multi-column aggregates -> tabular KPI/table view

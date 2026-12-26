@@ -36,6 +36,8 @@ Classify the user's question into exactly ONE intent:
 3. "hybrid": Requires BOTH structured SQL filtering/ranking (PostgreSQL) AND textual receipt inspection/explanation (ChromaDB RAG filtered by SQL `doc_ids`) — e.g., "Find the top 3 receipts with the largest reconciliation_diff and explain what items and anomalies appear on them", or "Show Shell Canada receipts with MISSING_TOTAL and summarize what was purchased".
 
 Routing guidelines:
+- Route exact/literal merchant names, specific product/SKU strings, or receipt-token searches (e.g., "Shell Canada", "air miles", "arctic bulk", "train_1131") to "hybrid" so PostgreSQL `ILIKE` (with `%` wildcards between words) finds matching `doc_id`s first and RAG inspects the receipt text.
+- Keep broad conceptual or thematic queries (e.g., "coffee shops or cafes", "alcoholic drinks like beer, wine, or cocktails", "breakfast meals") on "semantic" unless structured SQL ranking/aggregation is also requested.
 - Set `requires_chart=true` when the user asks for rankings, trends, distributions, comparisons, or breakdowns (usually false for single scalars or pure semantic summaries).
 - For "hybrid", ALWAYS set `sql_subquery_hint` to explicitly include `d.doc_id` in the SQL SELECT list so retrieved rows can filter ChromaDB RAG, and set `semantic_subquery_hint` for what to extract/explain from those receipts.
 - Use recent conversation history (if provided) to resolve follow-up pronouns ("those", "which of them", "that store", "the first one").

@@ -488,3 +488,58 @@ def test_ask_chat_cli_json_and_error_handling(
     assert "LLM_API_KEY missing" in str(exc_info.value)
     assert r1.doc_id
     engine.dispose()
+
+
+@pytest.mark.unit
+def test_pipeline_chroma_failure_degradation_and_router_prompt_calibration(tmp_path: Path) -> None:
+    from idp_analytics.analytics.router import _ROUTER_SYSTEM_PROMPT
+
+    assert "Shell Canada" in _ROUTER_SYSTEM_PROMPT and "hybrid" in _ROUTER_SYSTEM_PROMPT
+    assert "semantic" in _ROUTER_SYSTEM_PROMPT
+
+    engine, r1, _ = _seed_sqlite(tmp_path)
+    repo = ChatRepository(engine=engine)
+
+    class _BrokenRag:
+        def retrieve(self, *args, **kwargs):  # noqa: ARG002
+            raise ConnectionError("Chroma unreachable")
+
+    # 1. Semantic mode degrades gracefully on Chroma ConnectionError
+    sem_pipe = ConversationalAnalyticsPipeline(
+        llm_client=MockLLMClient(["unused"]),
+        rag_retriever=_BrokenRag(),  # type: ignore[arg-type]
+        chat_repo=repo,
+    )
+    sem_res = sem_pipe.ask(ChatRequest(question="Find coffee receipts", intent_override="semantic"))
+    assert sem_res.error is not None and "Chroma unreachable" in sem_res.error
+    assert sem_res.citations == []
+    assert "unavailable" in sem_res.answer.lower()
+    assert len(repo.get_history(sem_res.session_id)) == 2
+
+    # 2. Hybrid mode preserves SQL results, doc_ids, and SQL-grounded summary when Chroma fails
+    hyb_llm = MockLLMClient(
+        [
+            {
+                "sql": (
+                    "SELECT d.doc_id, i.seller_name, i.total_amount "
+                    "FROM documents d JOIN invoices i ON d.doc_id = i.doc_id "
+                    "WHERE d.sample_id = 'train_1131'"
+                )
+            },
+            "SHELLCANADAPRODUCTS (train_1131) total is 40.0.",
+        ]
+    )
+    hyb_pipe = ConversationalAnalyticsPipeline(
+        llm_client=hyb_llm,
+        sql_engine=TextToSQLEngine(llm_client=hyb_llm, engine=engine),
+        rag_retriever=_BrokenRag(),  # type: ignore[arg-type]
+        chat_repo=repo,
+    )
+    hyb_res = hyb_pipe.ask(ChatRequest(question="Inspect train_1131", intent_override="hybrid"))
+    assert hyb_res.error is not None and "Chroma unreachable" in hyb_res.error
+    assert hyb_res.sql_row_count == 1
+    assert hyb_res.generated_sql is not None
+    assert hyb_res.retrieved_doc_ids == [r1.doc_id]
+    assert "40.0" in hyb_res.answer
+    assert hyb_res.citations and hyb_res.citations[0].doc_id == r1.doc_id
+    engine.dispose()
