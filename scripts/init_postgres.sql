@@ -8,6 +8,19 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 -- -----------------------------------------------------------------------------
 -- 1. Core Tables
 -- -----------------------------------------------------------------------------
+-- No FK: rejected receipts do not yet have a documents row.
+CREATE TABLE IF NOT EXISTS receipt_ingestion_log (
+    event_id BIGSERIAL PRIMARY KEY,
+    doc_id UUID NOT NULL,
+    sample_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    token_digest CHAR(64) NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PENDING_FIX', 'RESOLVED')),
+    detail TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_receipt_attempts ON receipt_ingestion_log (doc_id, event_id DESC);
+
 CREATE TABLE IF NOT EXISTS documents (
     doc_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     filename VARCHAR(512) NOT NULL,
@@ -94,6 +107,7 @@ $$;
 REVOKE ALL ON SCHEMA public FROM analytics_readonly;
 GRANT USAGE ON SCHEMA public TO analytics_readonly;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO analytics_readonly;
+REVOKE SELECT ON receipt_ingestion_log FROM analytics_readonly;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO analytics_readonly;
 
 -- Enforce safe execution limits for LLM-generated analytical queries
