@@ -197,3 +197,81 @@ class QueryRouteResult(BaseModel):
         default=None,
         description="For semantic/hybrid queries, what qualitative context to retrieve.",
     )
+
+
+class Citation(BaseModel):
+    """Source receipt/chunk citation returned alongside grounded conversational answers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str
+    sample_id: str | None = None
+    seller_name: str | None = None
+    invoice_date: str | None = None
+    total_amount: float | None = None
+    snippet: str = ""
+    score: float | None = None
+    source_type: Literal["sql", "rag", "hybrid"] = "rag"
+
+
+class ChatMessageOut(BaseModel):
+    """Persisted conversational turn returned from PostgreSQL chat history."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    message_id: str
+    session_id: str
+    role: Literal["user", "assistant", "system"]
+    content: str
+    routed_intent: Literal["analytical", "semantic", "hybrid"] | None = None
+    generated_sql: str | None = None
+    retrieved_doc_ids: list[str] = Field(default_factory=list)
+    chart_spec: ChartSpec | None = None
+    created_at: datetime
+
+
+class ChatSessionOut(BaseModel):
+    """Summary metadata for a persisted conversational analytics session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    title: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    message_count: int = 0
+
+
+class ChatRequest(BaseModel):
+    """Incoming conversational analytics query payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(..., min_length=1)
+    session_id: str | None = None
+    top_k: int = Field(default=5, ge=1, le=20)
+    intent_override: Literal["analytical", "semantic", "hybrid"] | None = None
+    include_sql: bool = True
+
+
+class ChatResponse(BaseModel):
+    """Unified conversational analytics response across analytical, semantic, and hybrid tracks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    message_id: str | None = None
+    question: str
+    intent: Literal["analytical", "semantic", "hybrid"]
+    route: QueryRouteResult
+    answer: str
+    generated_sql: str | None = None
+    sql_rows: list[dict[str, Any]] = Field(default_factory=list)
+    sql_row_count: int = 0
+    sql_truncated: bool = False
+    chart_spec: ChartSpec | None = None
+    citations: list[Citation] = Field(default_factory=list)
+    retrieved_doc_ids: list[str] = Field(default_factory=list)
+    llm_model: str | None = None
+    latency_ms: float = 0.0
+    error: str | None = None
