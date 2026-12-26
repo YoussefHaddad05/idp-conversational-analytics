@@ -10,7 +10,7 @@ from uuid import uuid4
 import pytest
 from pydantic import BaseModel
 
-from idp_analytics.analytics.charts import build_chart_spec
+from idp_analytics.analytics.charts import _is_numeric_value, build_chart_spec
 from idp_analytics.analytics.llm_client import (
     FallbackLLMClient,
     GeminiLLMClient,
@@ -146,6 +146,8 @@ def test_text_to_sql_execution_self_correction_and_doc_ids(tmp_path: Path) -> No
     assert "receipt_ingestion_log" not in schema_prompt
     assert "documents" in schema_prompt and "invoices" in schema_prompt and "line_items" in schema_prompt
     assert "NULLS LAST" in schema_prompt
+    assert "doc_type = 'receipt'" in schema_prompt
+    assert "join multiplication" in schema_prompt.lower()
 
     engine = init_db(get_engine(f"sqlite:///{tmp_path / 'sql_test.db'}"))
     r1 = normalize_receipt(
@@ -427,3 +429,73 @@ def test_llm_fallback_chain_parsing_dedup_multi_hop_and_exhaustion(
     msg = str(exc_info.value)
     assert "gemini/gemini-3.1-flash-lite" in msg
     assert "All 2 LLM clients failed" in msg
+
+
+@pytest.mark.unit
+def test_chart_edge_cases_all_null_sparse_dates_temporal_boundaries_and_decimals() -> None:
+    # 1. All-None column (invoice_number) ignored so 2 numeric columns produce scatter
+    scatter_res = SQLQueryResult(
+        columns=["doc_id", "invoice_number", "subtotal", "total_amount"],
+        rows=[
+            {"doc_id": "111", "invoice_number": None, "subtotal": 10.0, "total_amount": 11.0},
+            {"doc_id": "222", "invoice_number": None, "subtotal": 20.0, "total_amount": 22.0},
+        ],
+        row_count=2,
+    )
+    scatter_spec = build_chart_spec("Plot subtotal versus total_amount", scatter_res)
+    assert scatter_spec is not None
+    assert scatter_spec.chart_type == "scatter"
+    assert scatter_spec.x_column == "subtotal"
+    assert scatter_spec.y_columns == ["total_amount"]
+
+    # 2. Complete categorical column + sparse date column containing Nones -> bar on seller_name
+    sparse_date_res = SQLQueryResult(
+        columns=["seller_name", "doc_id", "date", "total_amount"],
+        rows=[
+            {"seller_name": "Walmart", "doc_id": "1", "date": "2014-01-08", "total_amount": 904.06},
+            {"seller_name": "ROSS", "doc_id": "2", "date": None, "total_amount": 111.29},
+        ],
+        row_count=2,
+    )
+    bar_spec = build_chart_spec("Top receipt per store", sparse_date_res)
+    assert bar_spec is not None
+    assert bar_spec.chart_type == "bar"
+    assert bar_spec.x_column == "seller_name"
+    assert bar_spec.y_columns == ["total_amount"]
+
+    # 3. Metric names like day_count/yearly_avg are numeric (bar), while numeric year is temporal (line)
+    metric_name_res = SQLQueryResult(
+        columns=["seller_name", "day_count", "yearly_avg"],
+        rows=[
+            {"seller_name": "Walmart", "day_count": 5, "yearly_avg": 120.5},
+            {"seller_name": "TARGET", "day_count": 3, "yearly_avg": 85.0},
+        ],
+        row_count=2,
+    )
+    metric_spec = build_chart_spec("Store metrics", metric_name_res)
+    assert metric_spec is not None
+    assert metric_spec.chart_type == "bar"
+    assert metric_spec.x_column == "seller_name"
+    assert metric_spec.y_columns == ["day_count", "yearly_avg"]
+
+    year_res = SQLQueryResult(
+        columns=["year", "total_spend"],
+        rows=[
+            {"year": 2015, "total_spend": 100.0},
+            {"year": 2016, "total_spend": 200.0},
+            {"year": 2017, "total_spend": 300.0},
+        ],
+        row_count=3,
+    )
+    year_spec = build_chart_spec("Yearly spend", year_res)
+    assert year_spec is not None
+    assert year_spec.chart_type == "line"
+    assert year_spec.x_column == "year"
+
+    # 4. Decimal accepted; NaN / Inf / bool safely rejected
+    assert _is_numeric_value(Decimal("12.34")) is True
+    assert _is_numeric_value(Decimal("NaN")) is False
+    assert _is_numeric_value(Decimal("Infinity")) is False
+    assert _is_numeric_value(float("nan")) is False
+    assert _is_numeric_value(float("inf")) is False
+    assert _is_numeric_value(True) is False

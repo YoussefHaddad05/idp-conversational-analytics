@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 from idp_analytics.analytics.text_to_sql import SQLQueryResult
@@ -14,7 +16,8 @@ _PIE_HINT_RE = re.compile(
     re.I,
 )
 _TEMPORAL_NAME_RE = re.compile(
-    r"(date|month|year|week|day|quarter|period|timestamp|created_at|time_bucket)",
+    r"^(?:[a-z0-9]+_)*?(?:date|month|year|week|day|quarter|period|timestamp|created_at|time_bucket)"
+    r"(?:_(?:start|end|bucket|at))?$",
     re.I,
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}(?:-\d{2})?(?:[T\s].*)?$")
@@ -24,7 +27,15 @@ _ID_COLUMNS = frozenset(
 
 
 def _is_numeric_value(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    if isinstance(val, Decimal):
+        return val.is_finite()
+    return False
 
 
 def _is_temporal_column(col: str, values: list[Any]) -> bool:
@@ -83,6 +94,8 @@ def build_chart_spec(
         if col.lower() in _ID_COLUMNS:
             continue
         vals = col_values[col]
+        if all(v is None for v in vals):
+            continue
         if _is_temporal_column(col, vals):
             time_cols.append(col)
         elif _is_numeric_column(col, vals):
@@ -113,7 +126,15 @@ def build_chart_spec(
             data=result.rows,
         )
 
+    use_temporal = False
     if time_cols and num_cols:
+        time_nulls = sum(v is None for v in col_values[time_cols[0]])
+        has_cleaner_cat = any(
+            sum(v is None for v in col_values[c]) < time_nulls for c in cat_cols
+        )
+        use_temporal = time_nulls == 0 or not has_cleaner_cat
+
+    if use_temporal:
         x_col = time_cols[0]
         y_cols = num_cols[:4]
         chart_type = preferred_type if preferred_type in {"line", "area", "bar"} else "line"

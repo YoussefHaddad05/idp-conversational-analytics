@@ -149,6 +149,8 @@ Allowed tables (NO OTHER TABLES EXIST for analytics):
 
 WildReceipt & PostgreSQL Best Practices:
 - Output ONE valid PostgreSQL SELECT query (CTEs `WITH ... SELECT` allowed). Never write INSERT, UPDATE, DELETE, DROP, ALTER, or multi-statement SQL.
+- All seeded WildReceipt rows use `doc_type = 'receipt'` (even though financial fields live in the `invoices` table with `invoice_date`). Never add `WHERE d.doc_type = 'invoice'` for general database/receipt stats or because a prompt mentions `invoice_date` unless the user explicitly asks for uploaded PDF invoices.
+- Avoid join multiplication on `line_items`: never join `line_items` in the same outer `SELECT` as invoice-level aggregates like `AVG(total_amount)` or `SUM(total_amount)` (joining `line_items` duplicates invoice rows and inflates averages/sums). Compute `line_items` counts or sums in a separate CTE or scalar subquery (e.g., `(SELECT COUNT(*) FROM line_items) AS total_line_items`).
 - Use case-insensitive partial matching (`ILIKE '%...%'`) on `invoices.seller_name` and `line_items.description`, because WildReceipt often omits spaces (e.g., `SHELLCANADAPRODUCTS`, `MULTIGRAINCHEERIO`).
 - Use `li.line_total` for item spend (`unit_price` is usually NULL) and `COALESCE(li.quantity, 1)` for quantities.
 - Check `COALESCE(i.total_amount, i.estimated_total)` if a receipt had `MISSING_TOTAL`; `i.math_reconciled` is TRUE when printed amounts balance within $0.01 (`i.reconciliation_diff`).
