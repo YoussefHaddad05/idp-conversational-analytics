@@ -42,3 +42,22 @@ The importer must verify the reference belongs to a fresh job or documented
 review. The helper checks the digest and alignment but cannot authenticate an
 external job. Retagging requires the original tokens. Manual corrections can
 replace them. The log commits failures independently of receipt storage.
+
+## ChromaDB & RAG retrieval
+
+Use `chroma.ChromaVectorStore.from_settings()` for persistent local storage
+(`CHROMA_PERSIST_DIR`, default `./chroma_data`) or `mode="http"` for the Docker
+ChromaDB service (`CHROMA_HOST`, `CHROMA_PORT`). Embeddings are generated
+explicitly by `chroma.OnnxMiniLMEmbedder` (Chroma's local `all-MiniLM-L6-v2`
+ONNX model on CPU). Set `CHROMA_ONNX_MODEL_DIR` to point at a pre-downloaded
+model directory when running offline.
+
+- Single-page receipts and invoices are stored as one full-document chunk with
+  deterministic chunk ID `<doc_id>:0` and `metadata["doc_id"] == receipt.doc_id`
+  matching PostgreSQL. Reports are split into overlapping word windows.
+- `index_document()` / `index_documents()` upsert idempotently and prune stale
+  chunks if a re-indexed document shrinks.
+- `idp_analytics.analytics.RAGRetriever(store)` retrieves chunks (optionally
+  scoped by SQL-filtered `doc_ids` and Chroma metadata `where` filters), builds
+  cited context, and accepts an optional `generator(query, context)` callable
+  for LLM answer synthesis.
