@@ -12,9 +12,12 @@ from pydantic import BaseModel
 
 from idp_analytics.analytics.charts import build_chart_spec
 from idp_analytics.analytics.llm_client import (
+    FallbackLLMClient,
+    GeminiLLMClient,
     LLMResponseFormatError,
     MissingAPIKeyError,
     MockLLMClient,
+    OpenAICompatibleLLMClient,
     create_llm_client,
     is_missing_api_key,
     strip_markdown_fences,
@@ -44,25 +47,34 @@ def test_llm_client_factory_key_checks_and_json_fences() -> None:
     assert is_missing_api_key("sk-real-key-123") is False
 
     # Instantiation succeeds offline; invocation on unconfigured cloud key fails fast
-    gemini = create_llm_client(Settings(llm_provider="gemini", llm_api_key="your_llm_api_key_here"))
+    gemini = create_llm_client(
+        Settings(_env_file=None, llm_provider="gemini", llm_api_key="your_llm_api_key_here")
+    )
+    assert isinstance(gemini, GeminiLLMClient)
     assert gemini.provider == "gemini"
     with pytest.raises(MissingAPIKeyError):
         gemini.generate_text("hello")
 
-    groq = create_llm_client(Settings(llm_provider="groq", llm_api_key=""))
+    groq = create_llm_client(Settings(_env_file=None, llm_provider="groq", llm_api_key=""))
     assert groq.base_url == "https://api.groq.com/openai/v1"
     with pytest.raises(MissingAPIKeyError):
         groq.generate_json("hello")
 
     # Ollama does not require an API key and normalizes /v1 suffix
     ollama = create_llm_client(
-        Settings(llm_provider="ollama", llm_model="llama3.1", ollama_base_url="http://localhost:11434", llm_api_key="")
+        Settings(
+            _env_file=None,
+            llm_provider="ollama",
+            llm_model="llama3.1",
+            ollama_base_url="http://localhost:11434",
+            llm_api_key="",
+        )
     )
     assert ollama.provider == "ollama"
     assert ollama.base_url == "http://localhost:11434/v1"
 
     with pytest.raises(ValueError, match="Unsupported llm_provider"):
-        create_llm_client(Settings(llm_provider="unknown"))
+        create_llm_client(Settings(_env_file=None, llm_provider="unknown"))
 
     # Markdown fence stripping & Pydantic JSON validation
     fenced = '```json\n{"intent": "analytical", "score": 0.92}\n```'
@@ -278,3 +290,62 @@ def test_build_chart_spec_variants_and_strict_validation() -> None:
     tbl_spec = build_chart_spec("List receipts", detail)
     assert tbl_spec is not None
     assert tbl_spec.chart_type == "table"
+
+
+@pytest.mark.unit
+def test_llm_fallback_opt_in_and_runtime_recovery(caplog: pytest.LogCaptureFixture) -> None:
+    # Empty LLM_FALLBACK_PROVIDER returns direct primary client (no FallbackLLMClient wrapper)
+    direct = create_llm_client(
+        Settings(
+            _env_file=None,
+            llm_provider="gemini",
+            llm_model="gemini-3.8-flash",
+            llm_api_key="dummy-key",
+            llm_fallback_provider="",
+            llm_fallback_model="",
+        )
+    )
+    assert isinstance(direct, GeminiLLMClient)
+    assert not isinstance(direct, FallbackLLMClient)
+
+    # Non-empty LLM_FALLBACK_PROVIDER wraps primary + fallback cleanly
+    wrapped = create_llm_client(
+        Settings(
+            _env_file=None,
+            llm_provider="gemini",
+            llm_model="gemini-3.8-flash",
+            llm_api_key="dummy-key",
+            llm_fallback_provider="ollama",
+            llm_fallback_model="qwen3:8b",
+            ollama_base_url="http://localhost:11434",
+        )
+    )
+    assert isinstance(wrapped, FallbackLLMClient)
+    assert isinstance(wrapped.primary, GeminiLLMClient)
+    assert isinstance(wrapped.fallback, OpenAICompatibleLLMClient)
+    assert wrapped.fallback.provider == "ollama"
+    assert wrapped.fallback.model == "qwen3:8b"
+
+    # Primary failure in generate_text falls back once to secondary
+    def _boom_text(*args, **kwargs) -> str:  # noqa: ARG001
+        raise RuntimeError("primary unavailable")
+
+    failing_primary = MockLLMClient(_boom_text, provider="gemini", model="gemini-3.8-flash")
+    healthy_fallback = MockLLMClient(
+        ['{"intent": "analytical", "score": 0.99}', "Fallback RAG answer [Source 1]."],
+        provider="ollama",
+        model="qwen3:8b",
+    )
+    client = FallbackLLMClient(primary=failing_primary, fallback=healthy_fallback)
+
+    with caplog.at_level("WARNING"):
+        parsed = client.generate_json("route", response_model=_RoutePayload)
+        text = client.as_rag_generator()("Total?", "[Source 1]\ntotal_amount: 10.0")
+
+    assert isinstance(parsed, _RoutePayload)
+    assert parsed.intent == "analytical"
+    assert parsed.score == pytest.approx(0.99)
+    assert text == "Fallback RAG answer [Source 1]."
+    assert len(failing_primary.calls) == 2
+    assert len(healthy_fallback.calls) == 2
+    assert "retrying once on fallback" in caplog.text

@@ -3,6 +3,7 @@
 from idp_analytics.analytics.charts import build_chart_spec
 from idp_analytics.analytics.llm_client import (
     BaseLLMClient,
+    FallbackLLMClient,
     GeminiLLMClient,
     LLMClient,
     LLMResponseFormatError,
@@ -32,6 +33,7 @@ from idp_analytics.analytics.text_to_sql import (
 __all__ = [
     "ALLOWED_ANALYTICS_TABLES",
     "BaseLLMClient",
+    "FallbackLLMClient",
     "GeminiLLMClient",
     "LLMClient",
     "LLMResponseFormatError",

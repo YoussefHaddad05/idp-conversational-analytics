@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Callable, Sequence
@@ -27,6 +28,7 @@ _PLACEHOLDER_KEYS = frozenset(
 )
 _GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 _FENCE_RE = re.compile(r"^\s*```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
+logger = logging.getLogger(__name__)
 
 
 class MissingAPIKeyError(RuntimeError):
@@ -389,6 +391,119 @@ class MockLLMClient(BaseLLMClient):
 StaticLLMClient = MockLLMClient
 
 
+class FallbackLLMClient(BaseLLMClient):
+    """Opt-in wrapper that falls back to a secondary LLM client on primary failure."""
+
+    def __init__(self, primary: BaseLLMClient, fallback: BaseLLMClient) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.provider = primary.provider
+        self.model = primary.model
+
+    def generate_text(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        temperature: float = 0.0,
+    ) -> str:
+        try:
+            return self.primary.generate_text(
+                prompt,
+                system_prompt=system_prompt,
+                temperature=temperature,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Primary LLM (%s/%s) failed in generate_text (%s: %s); retrying once on fallback (%s/%s).",
+                self.primary.provider,
+                self.primary.model,
+                type(exc).__name__,
+                exc,
+                self.fallback.provider,
+                self.fallback.model,
+            )
+            return self.fallback.generate_text(
+                prompt,
+                system_prompt=system_prompt,
+                temperature=temperature,
+            )
+
+    def generate_json(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        response_model: type[TModel] | None = None,
+        temperature: float = 0.0,
+    ) -> dict[str, Any] | TModel:
+        try:
+            return self.primary.generate_json(
+                prompt,
+                system_prompt=system_prompt,
+                response_model=response_model,
+                temperature=temperature,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Primary LLM (%s/%s) failed in generate_json (%s: %s); retrying once on fallback (%s/%s).",
+                self.primary.provider,
+                self.primary.model,
+                type(exc).__name__,
+                exc,
+                self.fallback.provider,
+                self.fallback.model,
+            )
+            return self.fallback.generate_json(
+                prompt,
+                system_prompt=system_prompt,
+                response_model=response_model,
+                temperature=temperature,
+            )
+
+
+def _build_single_llm_client(
+    *,
+    provider: str,
+    model: str,
+    api_key: str,
+    base_url: str | None,
+    ollama_base_url: str,
+) -> BaseLLMClient:
+    eff_provider = provider.strip().lower()
+    eff_model = model.strip()
+    if eff_provider == "gemini":
+        return GeminiLLMClient(model=eff_model, api_key=api_key)
+    if eff_provider == "openai":
+        return OpenAICompatibleLLMClient(
+            provider="openai",
+            model=eff_model,
+            api_key=api_key,
+            base_url=base_url or None,
+            require_api_key=True,
+        )
+    if eff_provider == "groq":
+        return OpenAICompatibleLLMClient(
+            provider="groq",
+            model=eff_model,
+            api_key=api_key,
+            base_url=base_url or _GROQ_BASE_URL,
+            require_api_key=True,
+        )
+    if eff_provider == "ollama":
+        ollama_root = base_url or ollama_base_url
+        return OpenAICompatibleLLMClient(
+            provider="ollama",
+            model=eff_model,
+            api_key=api_key,
+            base_url=_normalize_openai_v1_url(ollama_root),
+            require_api_key=False,
+        )
+    raise ValueError(
+        f"Unsupported llm_provider {eff_provider!r}; expected gemini, openai, groq, or ollama."
+    )
+
+
 def create_llm_client(
     settings: Settings | None = None,
     *,
@@ -396,41 +511,50 @@ def create_llm_client(
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
+    fallback_provider: str | None = None,
+    fallback_model: str | None = None,
+    fallback_api_key: str | None = None,
+    fallback_base_url: str | None = None,
 ) -> BaseLLMClient:
     """Instantiate the configured LLM client from `.env` / Settings without network I/O."""
     cfg = settings or get_settings()
     eff_provider = (provider or cfg.llm_provider).strip().lower()
     eff_model = (model or cfg.llm_model).strip()
     eff_key = api_key if api_key is not None else cfg.llm_api_key
-    eff_base_url = base_url if base_url is not None else os.getenv("LLM_BASE_URL")
+    eff_base_url = base_url if base_url is not None else (cfg.llm_base_url or os.getenv("LLM_BASE_URL"))
 
-    if eff_provider == "gemini":
-        return GeminiLLMClient(model=eff_model, api_key=eff_key)
-    if eff_provider == "openai":
-        return OpenAICompatibleLLMClient(
-            provider="openai",
-            model=eff_model,
-            api_key=eff_key,
-            base_url=eff_base_url or None,
-            require_api_key=True,
-        )
-    if eff_provider == "groq":
-        return OpenAICompatibleLLMClient(
-            provider="groq",
-            model=eff_model,
-            api_key=eff_key,
-            base_url=eff_base_url or _GROQ_BASE_URL,
-            require_api_key=True,
-        )
-    if eff_provider == "ollama":
-        ollama_root = eff_base_url or cfg.ollama_base_url
-        return OpenAICompatibleLLMClient(
-            provider="ollama",
-            model=eff_model,
-            api_key=eff_key,
-            base_url=_normalize_openai_v1_url(ollama_root),
-            require_api_key=False,
-        )
-    raise ValueError(
-        f"Unsupported llm_provider {eff_provider!r}; expected gemini, openai, groq, or ollama."
+    primary = _build_single_llm_client(
+        provider=eff_provider,
+        model=eff_model,
+        api_key=eff_key,
+        base_url=eff_base_url,
+        ollama_base_url=cfg.ollama_base_url,
     )
+
+    eff_fb_provider = (
+        fallback_provider if fallback_provider is not None else cfg.llm_fallback_provider
+    ).strip().lower()
+    if not eff_fb_provider:
+        return primary
+
+    eff_fb_model = (
+        fallback_model if fallback_model is not None else cfg.llm_fallback_model
+    ).strip()
+    if not eff_fb_model:
+        raise ValueError(
+            "llm_fallback_model must be configured when llm_fallback_provider is set."
+        )
+    eff_fb_key = fallback_api_key if fallback_api_key is not None else cfg.llm_fallback_api_key
+    eff_fb_base_url = (
+        fallback_base_url
+        if fallback_base_url is not None
+        else (cfg.llm_fallback_base_url or None)
+    )
+    fallback = _build_single_llm_client(
+        provider=eff_fb_provider,
+        model=eff_fb_model,
+        api_key=eff_fb_key,
+        base_url=eff_fb_base_url,
+        ollama_base_url=cfg.ollama_base_url,
+    )
+    return FallbackLLMClient(primary=primary, fallback=fallback)
