@@ -37,9 +37,10 @@ ocr = [
     "pymupdf>=1.24.0",
     "pdfplumber>=0.11.0",
     "opencv-python-headless>=4.9.0",
-    "paddleocr>=2.7.3",
-    "easyocr>=1.7.1",
+    "paddleocr>=3.2,<4",
+    "paddlepaddle>=3.2,<4",
 ]
+ocr-fallback = ["easyocr>=1.7.1"]
 api = [
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.30.0",

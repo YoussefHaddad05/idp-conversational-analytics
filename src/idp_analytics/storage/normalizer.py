@@ -1,0 +1,422 @@
+"""Normalize one receipt. No database writes. Monetary differences are signed."""
+
+import re
+from collections import defaultdict
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from statistics import mean
+from typing import Literal
+from uuid import UUID, uuid5
+
+from pydantic import BaseModel, Field
+
+from idp_analytics.schemas import ExtractedInvoice
+from idp_analytics.storage.receipt_spans import (
+    CENT,
+    CURRENCIES,
+    CURRENCY_RE,
+    Span,
+    extract_spans,
+    merged_amounts,
+    pair_items,
+    parse_amount,
+    same_row,
+)
+
+RECEIPT_NAMESPACE = UUID("79a13d24-5df6-47ca-9079-6d1cb2bfc081")
+FINANCIAL = ("SUBTOTAL", "TAX", "TIPS", "TOTAL")
+CONTEXT = re.compile(
+    r"change|cash|visa|mastercard|amex|tender|swiped|balance\s*due|"
+    r"grand\s*total|sub[\s-]*total|total|tips?|tax",
+    re.I,
+)
+
+
+def receipt_id(sample_id: str) -> str:
+    if not sample_id.strip():
+        raise ValueError("sample_id is required")
+    return str(uuid5(RECEIPT_NAMESPACE, sample_id))
+
+
+class Candidate(BaseModel):
+    field: str
+    amount: Decimal
+    context: str = ""
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    start: int | None = None
+    merged: bool = False
+    source: Literal["model", "ocr"] = "model"
+
+
+class NormalizedReceipt(ExtractedInvoice):
+    upload_timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    doc_id: str
+    sample_id: str
+    estimated_total: Decimal | None = None
+    line_items_sum: Decimal | None = None
+    reconciliation_diff: Decimal | None = None
+    math_reconciled: bool | None = None
+    verification_status: Literal["VERIFIED", "UNVERIFIED"] = "UNVERIFIED"
+    anomaly_flags: list[str] = Field(default_factory=list)
+    corrections: list[str] = Field(default_factory=list)
+    original_spans: list[Span] = Field(default_factory=list)
+    candidates: list[Candidate] = Field(default_factory=list)
+    ocr_recheck: Literal["NOT_REQUIRED", "UNAVAILABLE", "FAILED", "COMPLETED"] = "NOT_REQUIRED"
+
+
+def _context(text):
+    matches = CONTEXT.findall(text)
+    return re.sub(r"[\s-]", "", matches[-1]).upper() if matches else ""
+
+
+def _candidates(spans, tokens, boxes, flags):
+    for span in [*spans, *merged_amounts(spans)]:
+        if span.field not in FINANCIAL:
+            continue
+        amount = parse_amount(span.text)
+        if amount is None:
+            flags.add("INVALID_AMOUNT")
+            continue
+        before = []
+        for i in range(span.start - 1, max(-1, span.start - 6), -1):
+            if parse_amount(tokens[i]) is not None:
+                break
+            if boxes is not None and not same_row(span.box, boxes[i]):
+                break
+            before.insert(0, tokens[i])
+        yield Candidate(
+            field=span.field,
+            amount=amount,
+            context=_context(" ".join(before)),
+            confidence=span.confidence,
+            start=span.start,
+            merged=span.merged,
+        )
+
+
+def _parse_temporal(value, formats):
+    for fmt in formats:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _best(options):
+    return max(
+        options,
+        key=lambda c: (
+            c.context == "GRANDTOTAL",
+            c.merged,
+            c.context in ("TOTAL", "SUBTOTAL", "TAX", "TIP", "TIPS"),
+            c.confidence or 0,
+            c.start or 0,
+        ),
+        default=None,
+    )
+
+
+def _diff(values, item_sum):
+    sub, tax, tip, total = values
+    base = sub if sub is not None else item_sum
+    if total is None or base is None:
+        return None
+    return total - base - (tax or 0) - (tip or 0)
+
+
+def _review_image(path, reader, flags):
+    if not path or not Path(path).is_file():
+        flags.add("OCR_UNAVAILABLE")
+        return "UNAVAILABLE", []
+    try:
+        if reader is None:
+            from idp_analytics.storage.receipt_ocr import read_amounts
+
+            reader = read_amounts
+        values = list(reader(Path(path)))
+        for c in values:
+            if c.field not in FINANCIAL or parse_amount(str(c.amount)) is None:
+                raise ValueError("invalid OCR result")
+            c.source = "ocr"
+        return "COMPLETED", values
+    except (ImportError, FileNotFoundError):
+        flags.add("OCR_UNAVAILABLE")
+        return "UNAVAILABLE", []
+    except Exception:
+        # Refuse to replace printed values on an OCR engine or image error.
+        flags.add("OCR_FAILED")
+        return "FAILED", []
+
+
+def normalize_receipt(
+    sample_id: str,
+    tokens: Sequence[str],
+    bio_tags: Sequence[str],
+    bboxes: Sequence[Sequence[int]] | None = None,
+    confidences: Sequence[float] | None = None,
+    *,
+    image_path: str | Path | None = None,
+    ocr_reader: Callable[[Path], Sequence[Candidate]] | None = None,
+    source: Literal["upload", "wildreceipt"] = "wildreceipt",
+    filename: str | None = None,
+    confidence_threshold: float = 0.8,
+    extraction_model: str = "layoutlmv3",
+) -> NormalizedReceipt:
+    """Use normalized boxes, aligned BIO tags and optional extraction confidences.
+
+    A positive difference means the printed total exceeds the observed components.
+    Unknown taxes or tips stay null. Missing evidence never creates a confirmed amount.
+    """
+    if not 0 <= confidence_threshold <= 1:
+        raise ValueError("confidence_threshold must be in [0, 1]")
+    flags, corrections = set(), []
+    spans = extract_spans(sample_id, tokens, bio_tags, bboxes, confidences, flags, corrections)
+    by_field = defaultdict(list)
+    for s in spans:
+        by_field[s.field].append(s)
+
+    def text(key):
+        return " ".join(s.text for s in by_field[key])
+
+    date = _parse_temporal(
+        text("DATE"),
+        (
+            "%Y-%m-%d",
+            "%Y/%m/%d",
+            "%m/%d/%Y",
+            "%d/%m/%Y",
+            "%m/%d/%y",
+            "%d-%m-%Y",
+            "%d %b %Y",
+            "%b %d, %Y",
+        ),
+    )
+    time = _parse_temporal(
+        text("TIME").upper().replace(" ", ""), ("%H:%M:%S", "%H:%M", "%I:%M%p", "%I:%M:%S%p")
+    )
+    if date is None:
+        flags.add("MISSING_DATE")
+    items = pair_items(spans, flags)
+    item_sum = None
+    if (
+        items
+        and "UNPAIRED_LINE_FIELD" not in flags
+        and all(i.line_total is not None for i in items)
+    ):
+        item_sum = sum(i.line_total for i in items)
+    candidates = list(_candidates(spans, tokens, bboxes, flags))
+    # Untagged cash and change can support an estimate but never a confirmed total.
+    for i, token in enumerate(tokens):
+        if not i or bio_tags[i] != "O" or _context(tokens[i - 1]) not in {"CASH", "CHANGE"}:
+            continue
+        if bboxes is not None and not same_row(bboxes[i - 1], bboxes[i]):
+            continue
+        amount = parse_amount(token)
+        if amount is not None:
+            candidates.append(
+                Candidate(field="PAYMENT", amount=amount, context=_context(tokens[i - 1]), start=i)
+            )
+    options = defaultdict(list)
+    payments = {}
+    if len(by_field["TOTAL"]) > 1:
+        flags.add("DUPLICATE_TOTAL_SPAN")
+    for c in candidates:
+        if c.context in {
+            "CHANGE",
+            "CASH",
+            "VISA",
+            "MASTERCARD",
+            "AMEX",
+            "TENDER",
+            "SWIPED",
+            "BALANCEDUE",
+        }:
+            payments[c.context] = c.amount
+            flags.add("PAYMENT_TOTAL_FILTERED")
+            corrections.append(f"Excluded {c.amount} at token {c.start}: {c.context}")
+        else:
+            options[c.field].append(c)
+    chosen = [_best(options[k]) for k in FINANCIAL]
+    values = [c.amount if c else None for c in chosen]
+    sub, tax, tip, total = values
+    diff = _diff(values, item_sum)
+    line_error = sub is not None and item_sum is not None and abs(item_sum - sub) > CENT
+    recheck = "NOT_REQUIRED"
+    extra = []
+    if (diff is not None and abs(diff) > CENT) or line_error or "LINE_PRICE_MISMATCH" in flags:
+        recheck, extra = _review_image(image_path, ocr_reader, flags)
+        candidates.extend(extra)
+
+    # Consider only corrections backed by existing evidence. Never solve for a missing field.
+    alternatives = []
+    if total is not None:
+        if sub is not None and sub > total and (tax or 0) + (tip or 0) > CENT:
+            alternatives.append(([total, tax, tip, sub], "Swapped SUBTOTAL and TOTAL"))
+        for index, field in enumerate(FINANCIAL):
+            if values[index] is None:
+                continue
+            for c in options[field] + [a for a in extra if a.field == field]:
+                if c.amount == values[index]:
+                    continue
+                trial = values.copy()
+                trial[index] = c.amount
+                # A second OCR reading must agree with the math and have credible confidence.
+                if c.source == "ocr" and (c.confidence or 0) < confidence_threshold:
+                    continue
+                if (
+                    c.source == "model"
+                    and (
+                        chosen[index].context == "GRANDTOTAL"
+                        or (c.confidence is not None and c.confidence < confidence_threshold)
+                    )
+                    and not any(
+                        a.field == field
+                        and a.amount == c.amount
+                        and (a.confidence or 0) >= confidence_threshold
+                        for a in extra
+                    )
+                ):
+                    continue
+                alternatives.append((trial, f"{field}: {values[index]} -> {c.amount} ({c.source})"))
+    valid = {}
+    for trial, reason in alternatives:
+        delta = _diff(trial, item_sum)
+        # Do not contradict a strong independent re-reading of the printed field.
+        if any(
+            a.confidence is not None
+            and a.confidence >= confidence_threshold
+            and values[FINANCIAL.index(a.field)] == a.amount
+            and trial[FINANCIAL.index(a.field)] != a.amount
+            for a in extra
+        ):
+            continue
+        if delta is None or abs(delta) > CENT:
+            continue
+        if trial[0] is not None and (
+            trial[0] > trial[3] or (item_sum is not None and abs(trial[0] - item_sum) > CENT)
+        ):
+            continue
+        valid[tuple(trial)] = reason
+    if (diff is not None and abs(diff) > CENT) or line_error:
+        if len(valid) == 1:
+            values, reason = next(iter(valid.items()))
+            corrections.append(reason + ": arithmetic confirmed")
+            sub, tax, tip, total = values
+            diff = _diff(values, item_sum)
+        elif len(valid) > 1:
+            flags.add("AMBIGUOUS_CORRECTION")
+    for c in chosen:
+        if c and c.merged and c.amount == values[FINANCIAL.index(c.field)]:
+            corrections.append(f"Merged adjacent {c.field} fragments at token {c.start}")
+    if len({c.amount for c in options["TOTAL"]}) > 1:
+        corrections.append(f"Selected TOTAL {total} using context, geometry and reconciliation")
+        if diff is None and not chosen[-1].merged and chosen[-1].context != "GRANDTOTAL":
+            flags.add("AMBIGUOUS_TOTAL")
+
+    estimate = None
+    if total is None:
+        flags.add("MISSING_TOTAL")
+        if "CASH" in payments and "CHANGE" in payments and payments["CASH"] >= payments["CHANGE"]:
+            estimate = payments["CASH"] - payments["CHANGE"]
+    if sub is not None and item_sum is not None and abs(item_sum - sub) > CENT:
+        flags.add("LINE_SUM_MISMATCH")
+    if diff is not None and abs(diff) > CENT:
+        flags.add("MATH_MISMATCH")
+    if sub is not None and total is not None and sub > total:
+        flags.add("SUBTOTAL_GT_TOTAL")
+    reconciled = None if diff is None else abs(diff) <= CENT
+    if flags & {"LINE_SUM_MISMATCH", "LINE_PRICE_MISMATCH", "SUBTOTAL_GT_TOTAL"}:
+        reconciled = False
+
+    codes = set()
+    for s in spans:
+        if s.field in (*FINANCIAL, "PROD_PRICE"):
+            for match in CURRENCY_RE.findall(s.text.upper()):
+                codes.add(CURRENCIES.get(match, match))
+    if len(codes) > 1:
+        flags.add("CURRENCY_CONFLICT")
+    scores = {
+        k: mean(s.confidence for s in group)
+        for k, group in by_field.items()
+        if group and confidences is not None
+    }
+    if scores and (
+        mean(confidences) < confidence_threshold
+        or any(v < confidence_threshold for v in scores.values())
+    ):
+        flags.add("LOW_CONFIDENCE")
+    informational = {"BIO_REPAIRED", "PAYMENT_TOTAL_FILTERED", "DUPLICATE_TOTAL_SPAN"}
+    review = bool(flags - informational)
+    return NormalizedReceipt(
+        doc_id=receipt_id(sample_id),
+        sample_id=sample_id,
+        filename=filename or sample_id,
+        raw_text=" ".join(tokens),
+        source=source,
+        extraction_model=extraction_model,
+        seller_name=text("STORE_NAME") or None,
+        seller_address=text("STORE_ADDR") or None,
+        seller_phone=text("TEL") or None,
+        invoice_date=date.date() if date else None,
+        receipt_time=time.time().isoformat() if time else None,
+        line_items=items,
+        subtotal=sub,
+        tax_amount=tax,
+        tip_amount=tip,
+        total_amount=total,
+        estimated_total=estimate,
+        currency=next(iter(codes)) if len(codes) == 1 else None,
+        line_items_sum=item_sum,
+        reconciliation_diff=diff,
+        math_reconciled=reconciled,
+        original_spans=spans,
+        candidates=candidates,
+        anomaly_flags=sorted(flags),
+        corrections=corrections,
+        ocr_recheck=recheck,
+        needs_review=review,
+        status="needs_review" if review else "processed",
+        verification_status="VERIFIED" if reconciled and not review else "UNVERIFIED",
+        avg_confidence=mean(confidences) if confidences is not None else 0.0,
+        field_confidences=scores,
+    )
+
+
+def to_chroma_metadata(receipt: NormalizedReceipt) -> dict[str, str | float | bool]:
+    fields = (
+        "doc_id",
+        "doc_type",
+        "sample_id",
+        "seller_name",
+        "invoice_date",
+        "total_amount",
+        "tax_amount",
+        "tip_amount",
+        "currency",
+        "needs_review",
+        "verification_status",
+        "subtotal",
+        "math_reconciled",
+        "reconciliation_diff",
+        "line_items_sum",
+    )
+    out = {}
+    for key in fields:
+        value = getattr(receipt, key)
+        if value is not None:
+            out[key] = (
+                float(value)
+                if isinstance(value, Decimal)
+                else (value.isoformat() if key == "invoice_date" else value)
+            )
+    if receipt.anomaly_flags:
+        out["anomaly_flags"] = ",".join(receipt.anomaly_flags)
+    return out
+
+
+def to_chroma_document(receipt: NormalizedReceipt) -> str:
+    header = "\n".join(f"{k}: {v}" for k, v in to_chroma_metadata(receipt).items())
+    return f"{header}\nOriginal receipt:\n{receipt.raw_text}"
