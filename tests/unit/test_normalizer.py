@@ -355,3 +355,150 @@ def test_store_name_dedup_and_date_year_bounds():
         ["B-STORE_NAME", "I-STORE_NAME", "B-TOTAL"],
     )
     assert r4.seller_name == "Walmart"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw_dates", "expected_iso"),
+    [
+        (["2018-03-14", "2018-03-14"], "2018-03-14"),
+        (["bad-date", "2019-07-04"], "2019-07-04"),
+        (["10/24/14"], "2014-10-24"),
+        (["16/02/23"], "2023-02-16"),
+        (["29Jan-2017"], "2017-01-29"),
+        (["14Jan'18"], "2018-01-14"),
+        (["OCT.31'14"], "2014-10-31"),
+        (["MONJANUARY11.2016"], "2016-01-11"),
+        (["FRI23-10-92"], "1992-10-23"),
+        (["08.06.95"], "1995-06-08"),
+        (["5/20/2018Sun"], "2018-05-20"),
+        (["21-Feb-2016,"], "2016-02-21"),
+    ],
+)
+def test_receipt_date_parsing_formats_and_duplicates(
+    raw_dates: list[str], expected_iso: str
+) -> None:
+    tokens = [*raw_dates, "10.00"]
+    tags = [*("B-DATE" for _ in raw_dates), "B-TOTAL"]
+    r = normalize_receipt("DATE_FMT", tokens, tags)
+    assert r.invoice_date is not None
+    assert r.invoice_date.isoformat() == expected_iso
+    assert "MISSING_DATE" not in r.anomaly_flags
+
+
+@pytest.mark.unit
+def test_future_bikram_sambat_date_rejected() -> None:
+    r = normalize_receipt("BS_FUTURE", ["05/10/2074", "10.00"], ["B-DATE", "B-TOTAL"])
+    assert r.invoice_date is None
+    assert "MISSING_DATE" in r.anomaly_flags
+
+
+@pytest.mark.unit
+def test_negative_refund_subtotal_gt_total_uses_magnitude() -> None:
+    balanced = normalize_receipt(
+        "REF_BAL",
+        ["SUBTOTAL", "-60.00", "TAX", "-5.70", "TOTAL", "-65.70"],
+        ["O", "B-SUBTOTAL", "O", "B-TAX", "O", "B-TOTAL"],
+    )
+    assert balanced.math_reconciled is True
+    assert "SUBTOTAL_GT_TOTAL" not in balanced.anomaly_flags
+
+    unbalanced = normalize_receipt(
+        "REF_UNBAL",
+        ["SUBTOTAL", "-70.00", "TAX", "-5.00", "TOTAL", "-65.00"],
+        ["O", "B-SUBTOTAL", "O", "B-TAX", "O", "B-TOTAL"],
+    )
+    assert unbalanced.math_reconciled is False
+    assert "SUBTOTAL_GT_TOTAL" in unbalanced.anomaly_flags
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("tokens", "tags", "expected_currency", "expected_total"),
+    [
+        (["RM28.00"], ["B-TOTAL"], "MYR", D("28.00")),
+        (["EC$13.20"], ["B-TOTAL"], "XCD", D("13.20")),
+        (["฿200.00"], ["B-TOTAL"], "THB", D("200.00")),
+        (["285000vnd"], ["B-TOTAL"], "VND", D("285000.00")),
+        (["Rp", "318.000"], ["O", "B-TOTAL"], None, D("318.000")),
+        (["Rp318.000"], ["B-TOTAL"], "IDR", D("318000.00")),
+        (["CHF", "54.50"], ["O", "B-TOTAL"], "CHF", D("54.50")),
+        (["Total:AED", "44.00"], ["O", "B-TOTAL"], "AED", D("44.00")),
+        (["CAD$", "19.99"], ["O", "B-TOTAL"], "CAD", D("19.99")),
+        (["S$15.50"], ["B-TOTAL"], "SGD", D("15.50")),
+        (["US$", "*114.00"], ["O", "B-TOTAL"], "USD", D("114.00")),
+        (["+$9.00"], ["B-TOTAL"], "USD", D("9.00")),
+        (["-$9.00"], ["B-TOTAL"], "USD", D("-9.00")),
+        (["5.00*"], ["B-TOTAL"], None, D("5.00")),
+    ],
+)
+def test_currency_detection_and_amount_parsing(
+    tokens: list[str],
+    tags: list[str],
+    expected_currency: str | None,
+    expected_total: D,
+) -> None:
+    r = normalize_receipt("CURR", tokens, tags)
+    assert r.currency == expected_currency
+    assert r.total_amount == expected_total
+
+
+@pytest.mark.unit
+def test_currency_negative_and_precision_edge_cases() -> None:
+    assert parse_amount("3.459 USD") == D("3.459")
+    assert parse_amount("318.000", currency="IDR") == D("318000.00")
+    assert parse_amount("1.234.567") == D("1234567.00")
+
+    # Words containing "rm", "rp", or Target's "RP" label must never trigger false currencies
+    for decoy in ("farm", "corp", "RP"):
+        r = normalize_receipt("DECOY", [decoy, "12.50"], ["O", "B-TOTAL"])
+        assert r.currency is None
+        assert r.total_amount == D("12.50")
+
+
+@pytest.mark.unit
+def test_line_item_quantities_and_negative_refund_quantity() -> None:
+    r = normalize_receipt(
+        "QTY",
+        [
+            "Coffee",
+            "1,00",
+            "3.50",
+            "Tea",
+            "2@",
+            "4.00",
+            "Steak",
+            "-1",
+            "-14.99",
+            "Water",
+            "x3",
+            "3.00",
+        ],
+        [
+            "B-PROD_ITEM",
+            "B-PROD_QUANTITY",
+            "B-PROD_PRICE",
+            "B-PROD_ITEM",
+            "B-PROD_QUANTITY",
+            "B-PROD_PRICE",
+            "B-PROD_ITEM",
+            "B-PROD_QUANTITY",
+            "B-PROD_PRICE",
+            "B-PROD_ITEM",
+            "B-PROD_QUANTITY",
+            "B-PROD_PRICE",
+        ],
+    )
+    assert "INVALID_QUANTITY" not in r.anomaly_flags
+    assert [i.quantity for i in r.line_items] == [D("1.00"), D("2"), D("-1"), D("3")]
+    assert [i.line_total for i in r.line_items] == [D("3.50"), D("4.00"), D("-14.99"), D("3.00")]
+
+
+@pytest.mark.unit
+def test_best_total_avoids_subtotal_labeled_span() -> None:
+    r = normalize_receipt(
+        "BEST_TOT",
+        ["SUBTOTAL", "293.75", "TAX", "38.19", "TOTAL", "331.94"],
+        ["O", "B-TOTAL", "O", "B-TAX", "O", "B-TOTAL"],
+    )
+    assert r.total_amount == D("331.94")

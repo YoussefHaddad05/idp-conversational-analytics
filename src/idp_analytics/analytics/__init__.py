@@ -15,12 +15,15 @@ from idp_analytics.analytics.llm_client import (
     is_missing_api_key,
     strip_markdown_fences,
 )
+from idp_analytics.analytics.pipeline import ConversationalAnalyticsPipeline
 from idp_analytics.analytics.rag import (
     RAGResult,
     RAGRetriever,
     build_citations,
     format_rag_context,
 )
+from idp_analytics.analytics.router import QueryRouter
+from idp_analytics.analytics.summarizer import ResponseSummarizer
 from idp_analytics.analytics.text_to_sql import (
     ALLOWED_ANALYTICS_TABLES,
     SQLQueryResult,
@@ -33,6 +36,7 @@ from idp_analytics.analytics.text_to_sql import (
 __all__ = [
     "ALLOWED_ANALYTICS_TABLES",
     "BaseLLMClient",
+    "ConversationalAnalyticsPipeline",
     "FallbackLLMClient",
     "GeminiLLMClient",
     "LLMClient",
@@ -40,8 +44,10 @@ __all__ = [
     "MissingAPIKeyError",
     "MockLLMClient",
     "OpenAICompatibleLLMClient",
+    "QueryRouter",
     "RAGResult",
     "RAGRetriever",
+    "ResponseSummarizer",
     "SQLQueryResult",
     "SQLValidationError",
     "StaticLLMClient",

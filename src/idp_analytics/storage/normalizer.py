@@ -15,9 +15,8 @@ from pydantic import BaseModel, Field
 from idp_analytics.schemas import ExtractedInvoice
 from idp_analytics.storage.receipt_spans import (
     CENT,
-    CURRENCIES,
-    CURRENCY_RE,
     Span,
+    extract_currency_codes,
     extract_spans,
     merged_amounts,
     pair_items,
@@ -27,6 +26,54 @@ from idp_analytics.storage.receipt_spans import (
 
 RECEIPT_NAMESPACE = UUID("79a13d24-5df6-47ca-9079-6d1cb2bfc081")
 _MIN_RECEIPT_YEAR = 1980
+_BASE_DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%m/%d/%Y",
+    "%d/%m/%Y",
+    "%m/%d/%y",
+    "%d-%m-%Y",
+    "%d %b %Y",
+    "%b %d, %Y",
+)
+_EXTRA_DATE_FORMATS = (
+    "%Y.%m.%d",
+    "%d.%m.%Y",
+    "%m.%d.%Y",
+    "%d.%m.%y",
+    "%m.%d.%y",
+    "%d/%m/%y",
+    "%m-%d-%Y",
+    "%d-%m-%y",
+    "%m-%d-%y",
+    "%d %b %y",
+    "%d %B %Y",
+    "%d %B %y",
+    "%b %d %Y",
+    "%b %d %y",
+    "%B %d %Y",
+    "%B %d %y",
+    "%b %d, %y",
+    "%B %d, %Y",
+    "%B %d, %y",
+)
+_LEADING_WEEKDAY_RE = re.compile(
+    r"^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|"
+    r"Mon|Tue|Wed|Thu|Fri|Sat|Sun)\.?(?=\d|[A-Za-z]{3,}|\s)",
+    re.I,
+)
+_TRAILING_DAY_OR_AT_RE = re.compile(
+    r"(?:\((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\)|"
+    r"(?<=\d)(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|"
+    r"Mon|Tue|Wed|Thu|Fri|Sat|Sun|at))$",
+    re.I,
+)
+_SEPT_RE = re.compile(r"\bSept\b|(?<=\d)Sept(?=[\d'\s,-]|$)", re.I)
+_LETTER_DIGIT_SPLIT_RE = re.compile(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])")
+_ADJACENT_CURRENCY_CODE_RE = re.compile(
+    r"(?:EC\$|US\$|CAD\$|AUD\$|C\$|A\$|S\$|(?<![A-Za-z])(?:USD|EUR|GBP|CAD|AUD|INR|JPY|MYR|SGD|HKD|IDR|VND|THB|AED|CHF|XCD)(?![A-Za-z]))",
+    re.I,
+)
 FINANCIAL = ("SUBTOTAL", "TAX", "TIPS", "TOTAL")
 CONTEXT = re.compile(
     r"change|cash|visa|mastercard|amex|tender|swiped|balance\s*due|"
@@ -72,11 +119,11 @@ def _context(text):
     return re.sub(r"[\s-]", "", matches[-1]).upper() if matches else ""
 
 
-def _candidates(spans, tokens, boxes, flags):
+def _candidates(spans, tokens, boxes, flags, *, currency: str | None = None):
     for span in [*spans, *merged_amounts(spans)]:
         if span.field not in FINANCIAL:
             continue
-        amount = parse_amount(span.text)
+        amount = parse_amount(span.text, currency=currency)
         if amount is None:
             flags.add("INVALID_AMOUNT")
             continue
@@ -106,26 +153,49 @@ def _parse_temporal(value, formats):
     return None
 
 
-def _parse_receipt_date(value: str) -> datetime | None:
-    parsed = _parse_temporal(
-        value,
-        (
-            "%Y-%m-%d",
-            "%Y/%m/%d",
-            "%m/%d/%Y",
-            "%d/%m/%Y",
-            "%m/%d/%y",
-            "%d-%m-%Y",
-            "%d %b %Y",
-            "%b %d, %Y",
-        ),
-    )
-    if parsed is None:
-        return None
+def _clean_date_candidate(raw: str) -> str:
+    cleaned = raw.strip().replace("´", "'").replace("’", "'").replace("`", "'")
+    cleaned = cleaned.strip(",:;/-.*() \t")
+    cleaned = _LEADING_WEEKDAY_RE.sub("", cleaned).strip(",:;/-.*() \t")
+    cleaned = _TRAILING_DAY_OR_AT_RE.sub("", cleaned).strip(",:;/-.*() \t")
+    cleaned = _SEPT_RE.sub("Sep", cleaned)
+    # Normalize glued letter/digit transitions (e.g. 29Jan-2017, May.24'17, 14Jan'18, Nov15,2016)
+    spaced = _LETTER_DIGIT_SPLIT_RE.sub(" ", cleaned)
+    spaced = re.sub(r"[-.,]+", lambda m: " " if re.search(r"[A-Za-z]", cleaned) else m.group(0), spaced)
+    spaced = spaced.replace("'", " ")
+    return " ".join(spaced.split())
+
+
+def _is_valid_receipt_date(dt: datetime | None) -> bool:
+    if dt is None:
+        return False
     max_year = datetime.now(UTC).year + 1
-    if not (_MIN_RECEIPT_YEAR <= parsed.year <= max_year):
-        return None
-    return parsed
+    return _MIN_RECEIPT_YEAR <= dt.year <= max_year
+
+
+def _parse_receipt_date(value: str, date_spans: Sequence[Span] = ()) -> datetime | None:
+    candidates = [s.text for s in date_spans if s.text.strip()]
+    if value.strip() and value.strip() not in candidates:
+        candidates.append(value.strip())
+
+    # 1. Preserve original format precedence cleanly so valid dates never flip month/day
+    for cand in candidates:
+        dt = _parse_temporal(cand.strip(), _BASE_DATE_FORMATS)
+        if _is_valid_receipt_date(dt):
+            return dt
+
+    # 2. Try cleaned punctuation/month-name/2-digit/dot formats
+    for cand in candidates:
+        stripped = cand.strip().strip(",:;/-.*() \t")
+        dt = _parse_temporal(stripped, (*_BASE_DATE_FORMATS, *_EXTRA_DATE_FORMATS))
+        if _is_valid_receipt_date(dt):
+            return dt
+        cleaned = _clean_date_candidate(cand)
+        if cleaned and cleaned != stripped:
+            dt = _parse_temporal(cleaned, (*_BASE_DATE_FORMATS, *_EXTRA_DATE_FORMATS))
+            if _is_valid_receipt_date(dt):
+                return dt
+    return None
 
 
 def _assemble_store_name(spans: Sequence[Span]) -> str | None:
@@ -146,13 +216,54 @@ def _assemble_store_name(spans: Sequence[Span]) -> str | None:
     return " ".join(words) or None
 
 
-def _best(options):
+def _detect_currency_codes(
+    spans: Sequence[Span],
+    tokens: Sequence[str],
+    bboxes: Sequence[Sequence[int]] | None,
+) -> set[str]:
+    from idp_analytics.storage.receipt_spans import CURRENCIES
+
+    codes: set[str] = set()
+    for s in spans:
+        if s.field in (*FINANCIAL, "PROD_PRICE"):
+            codes.update(extract_currency_codes(s.text))
+            if s.start > 0:
+                prev_tok = tokens[s.start - 1]
+                if bboxes is None or s.box is None or same_row(s.box, bboxes[s.start - 1]):
+                    for match in _ADJACENT_CURRENCY_CODE_RE.findall(prev_tok):
+                        key = match.strip().upper()
+                        codes.add(CURRENCIES.get(key, key))
+    return codes
+
+
+def _context_priority(field: str, context: str) -> int:
+    if field == "TOTAL":
+        if context == "GRANDTOTAL":
+            return 3
+        if context == "TOTAL":
+            return 2
+        if context in ("TAX", "TIP", "TIPS", "SUBTOTAL"):
+            return -1
+        return 0
+    if field == "TIPS":
+        if context in ("TIP", "TIPS"):
+            return 2
+        if context in ("TOTAL", "SUBTOTAL", "TAX"):
+            return -1
+        return 0
+    if context == field:
+        return 2
+    if context in ("GRANDTOTAL", "TOTAL", "SUBTOTAL", "TAX", "TIP", "TIPS"):
+        return -1
+    return 0
+
+
+def _best(options, field: str = "TOTAL"):
     return max(
         options,
         key=lambda c: (
-            c.context == "GRANDTOTAL",
+            _context_priority(field, c.context),
             c.merged,
-            c.context in ("TOTAL", "SUBTOTAL", "TAX", "TIP", "TIPS"),
             c.confidence or 0,
             c.start or 0,
         ),
@@ -222,13 +333,16 @@ def normalize_receipt(
     def text(key):
         return " ".join(s.text for s in by_field[key])
 
-    date = _parse_receipt_date(text("DATE"))
+    codes = _detect_currency_codes(spans, tokens, bboxes)
+    inferred_currency = next(iter(codes)) if len(codes) == 1 else None
+
+    date = _parse_receipt_date(text("DATE"), by_field["DATE"])
     time = _parse_temporal(
         text("TIME").upper().replace(" ", ""), ("%H:%M:%S", "%H:%M", "%I:%M%p", "%I:%M:%S%p")
     )
     if date is None:
         flags.add("MISSING_DATE")
-    items = pair_items(spans, flags)
+    items = pair_items(spans, flags, currency=inferred_currency)
     item_sum = None
     if (
         items
@@ -236,7 +350,7 @@ def normalize_receipt(
         and all(i.line_total is not None for i in items)
     ):
         item_sum = sum(i.line_total for i in items)
-    candidates = list(_candidates(spans, tokens, bboxes, flags))
+    candidates = list(_candidates(spans, tokens, bboxes, flags, currency=inferred_currency))
     # Untagged cash and change can support an estimate but never a confirmed total.
     for i, token in enumerate(tokens):
         if not i or bio_tags[i] != "O" or _context(tokens[i - 1]) not in {"CASH", "CHANGE"}:
@@ -268,7 +382,7 @@ def normalize_receipt(
             corrections.append(f"Excluded {c.amount} at token {c.start}: {c.context}")
         else:
             options[c.field].append(c)
-    chosen = [_best(options[k]) for k in FINANCIAL]
+    chosen = [_best(options[k], k) for k in FINANCIAL]
     values = [c.amount if c else None for c in chosen]
     sub, tax, tip, total = values
     diff = _diff(values, item_sum)
@@ -325,7 +439,12 @@ def normalize_receipt(
         if delta is None or abs(delta) > CENT:
             continue
         if trial[0] is not None and (
-            trial[0] > trial[3] or (item_sum is not None and abs(trial[0] - item_sum) > CENT)
+            (
+                abs(trial[0]) > abs(trial[3]) + CENT
+                if (trial[0] < 0 and trial[3] < 0)
+                else trial[0] > trial[3]
+            )
+            or (item_sum is not None and abs(trial[0] - item_sum) > CENT)
         ):
             continue
         valid[tuple(trial)] = reason
@@ -354,17 +473,16 @@ def normalize_receipt(
         flags.add("LINE_SUM_MISMATCH")
     if diff is not None and abs(diff) > CENT:
         flags.add("MATH_MISMATCH")
-    if sub is not None and total is not None and sub > total:
-        flags.add("SUBTOTAL_GT_TOTAL")
+    if sub is not None and total is not None:
+        if sub < 0 and total < 0:
+            if abs(sub) > abs(total) + CENT:
+                flags.add("SUBTOTAL_GT_TOTAL")
+        elif sub > total:
+            flags.add("SUBTOTAL_GT_TOTAL")
     reconciled = None if diff is None else abs(diff) <= CENT
     if flags & {"LINE_SUM_MISMATCH", "LINE_PRICE_MISMATCH", "SUBTOTAL_GT_TOTAL"}:
         reconciled = False
 
-    codes = set()
-    for s in spans:
-        if s.field in (*FINANCIAL, "PROD_PRICE"):
-            for match in CURRENCY_RE.findall(s.text.upper()):
-                codes.add(CURRENCIES.get(match, match))
     if len(codes) > 1:
         flags.add("CURRENCY_CONFLICT")
     scores = {
