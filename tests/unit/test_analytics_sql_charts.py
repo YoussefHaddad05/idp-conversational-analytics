@@ -145,6 +145,7 @@ def test_text_to_sql_execution_self_correction_and_doc_ids(tmp_path: Path) -> No
     schema_prompt = get_analytics_schema_prompt()
     assert "receipt_ingestion_log" not in schema_prompt
     assert "documents" in schema_prompt and "invoices" in schema_prompt and "line_items" in schema_prompt
+    assert "NULLS LAST" in schema_prompt
 
     engine = init_db(get_engine(f"sqlite:///{tmp_path / 'sql_test.db'}"))
     r1 = normalize_receipt(

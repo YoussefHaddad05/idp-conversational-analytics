@@ -153,6 +153,8 @@ WildReceipt & PostgreSQL Best Practices:
 - Use `li.line_total` for item spend (`unit_price` is usually NULL) and `COALESCE(li.quantity, 1)` for quantities.
 - Check `COALESCE(i.total_amount, i.estimated_total)` if a receipt had `MISSING_TOTAL`; `i.math_reconciled` is TRUE when printed amounts balance within $0.01 (`i.reconciliation_diff`).
 - Check JSONB anomaly flags with `d.anomaly_flags ? 'FLAG_NAME'` (e.g., `'MISSING_TOTAL'`, `'MATH_MISMATCH'`, `'MISSING_DATE'`, `'PAYMENT_TOTAL_FILTERED'`).
+- Always add `NULLS LAST` on `ORDER BY ... DESC` queries (PostgreSQL sorts `NULL`s first on `DESC` by default).
+- For top-N spend/store/item rankings, filter out `NULL` group keys and missing amounts (e.g., `WHERE i.seller_name IS NOT NULL AND COALESCE(i.total_amount, i.estimated_total) IS NOT NULL` or `HAVING SUM(...) IS NOT NULL`).
 - Include `d.doc_id` when returning receipt-level rows so downstream RAG can cite exact documents.
 - Add `LIMIT 100` (or smaller) on non-aggregate row queries.
 - Return ONLY the SQL query (no explanation)."""
