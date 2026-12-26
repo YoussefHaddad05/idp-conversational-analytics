@@ -25,6 +25,9 @@ def _reader():
 
     return PaddleOCR(
         device="cpu",
+        # Avoid the oneDNN PIR conversion error on the PP-OCRv5 CPU path.
+        enable_mkldnn=False,
+        cpu_threads=2,
         text_detection_model_name="PP-OCRv5_mobile_det",
         text_detection_model_dir=str(det),
         text_recognition_model_name="en_PP-OCRv5_mobile_rec",

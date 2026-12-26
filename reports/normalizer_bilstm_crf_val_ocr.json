@@ -1,0 +1,93 @@
+{
+  "model": "bilstm_crf",
+  "split": "official/val",
+  "documents": 253,
+  "ocr_requested": true,
+  "baseline": "First parseable BIO span, with last span for sensitivity",
+  "scoring": "Exact decimal equality against a single distinct parseable gold value",
+  "fields": {
+    "TOTAL": {
+      "scored": 220,
+      "first_correct": 197,
+      "last_correct": 198,
+      "normalized_correct": 197,
+      "fixed": 3,
+      "regressed": 3,
+      "missing_after": 8,
+      "absent": 23,
+      "raw_when_absent": 5,
+      "normalized_when_absent": 5,
+      "unparseable": 8,
+      "ambiguous": 2
+    },
+    "SUBTOTAL": {
+      "scored": 179,
+      "first_correct": 157,
+      "last_correct": 152,
+      "normalized_correct": 153,
+      "fixed": 2,
+      "regressed": 6,
+      "missing_after": 15,
+      "absent": 70,
+      "raw_when_absent": 14,
+      "normalized_when_absent": 14,
+      "unparseable": 4
+    },
+    "TAX": {
+      "scored": 151,
+      "first_correct": 135,
+      "last_correct": 133,
+      "normalized_correct": 135,
+      "fixed": 1,
+      "regressed": 1,
+      "missing_after": 9,
+      "absent": 79,
+      "raw_when_absent": 8,
+      "normalized_when_absent": 8,
+      "ambiguous": 18,
+      "unparseable": 5
+    },
+    "TIPS": {
+      "absent": 239,
+      "raw_when_absent": 5,
+      "normalized_when_absent": 5,
+      "scored": 6,
+      "first_correct": 2,
+      "last_correct": 1,
+      "normalized_correct": 1,
+      "fixed": 0,
+      "regressed": 1,
+      "missing_after": 4,
+      "ambiguous": 6,
+      "unparseable": 2
+    }
+  },
+  "checks": {
+    "needs_review": 227,
+    "reconciled": 114,
+    "mismatched": 67,
+    "uncheckable": 72,
+    "with_items": 234,
+    "with_line_sum": 81
+  },
+  "ocr": {
+    "NOT_REQUIRED": 180,
+    "FAILED": 73
+  },
+  "flags": {
+    "DUPLICATE_TOTAL_SPAN": 55,
+    "UNPAIRED_LINE_FIELD": 112,
+    "INCOMPLETE_LINE_ITEMS": 119,
+    "INVALID_QUANTITY": 10,
+    "MISSING_DATE": 128,
+    "OCR_FAILED": 73,
+    "PAYMENT_TOTAL_FILTERED": 79,
+    "MATH_MISMATCH": 59,
+    "MISSING_TOTAL": 32,
+    "AMBIGUOUS_TOTAL": 3,
+    "INVALID_AMOUNT": 13,
+    "LINE_SUM_MISMATCH": 12,
+    "SUBTOTAL_GT_TOTAL": 11,
+    "LINE_PRICE_MISMATCH": 3
+  }
+}
