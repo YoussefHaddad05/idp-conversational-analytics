@@ -23,16 +23,28 @@ CREATE INDEX IF NOT EXISTS idx_receipt_attempts ON receipt_ingestion_log (doc_id
 
 CREATE TABLE IF NOT EXISTS documents (
     doc_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    sample_id VARCHAR(128) UNIQUE,
     filename VARCHAR(512) NOT NULL,
     doc_type VARCHAR(32) NOT NULL CHECK (doc_type IN ('invoice', 'receipt', 'report')),
     source VARCHAR(32) NOT NULL CHECK (source IN ('wildreceipt', 'upload')),
+    split VARCHAR(32) CHECK (split IN ('train', 'val', 'test')),
     upload_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     raw_text TEXT NOT NULL DEFAULT '',
     summary TEXT,
     extraction_model VARCHAR(64),
+    source_model VARCHAR(64),
     avg_confidence DOUBLE PRECISION,
     needs_review BOOLEAN NOT NULL DEFAULT FALSE,
-    status VARCHAR(32) NOT NULL DEFAULT 'processed'
+    status VARCHAR(32) NOT NULL DEFAULT 'processed',
+    verification_status VARCHAR(16) NOT NULL DEFAULT 'UNVERIFIED'
+        CHECK (verification_status IN ('VERIFIED', 'UNVERIFIED')),
+    ocr_recheck VARCHAR(16) NOT NULL DEFAULT 'NOT_REQUIRED'
+        CHECK (ocr_recheck IN ('NOT_REQUIRED', 'UNAVAILABLE', 'FAILED', 'COMPLETED')),
+    anomaly_flags JSONB NOT NULL DEFAULT '[]'::jsonb,
+    corrections JSONB NOT NULL DEFAULT '[]'::jsonb,
+    field_confidences JSONB NOT NULL DEFAULT '{}'::jsonb,
+    original_spans JSONB NOT NULL DEFAULT '[]'::jsonb,
+    candidates JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 
 CREATE TABLE IF NOT EXISTS invoices (
@@ -52,6 +64,10 @@ CREATE TABLE IF NOT EXISTS invoices (
     tip_amount NUMERIC(12, 2),
     discount_amount NUMERIC(12, 2),
     total_amount NUMERIC(12, 2),
+    estimated_total NUMERIC(12, 2),
+    line_items_sum NUMERIC(12, 2),
+    reconciliation_diff NUMERIC(12, 2),
+    math_reconciled BOOLEAN,
     currency VARCHAR(10),
     payment_terms TEXT
 );
@@ -85,11 +101,16 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 
 -- Indexes for analytical queries and filtering
+CREATE INDEX IF NOT EXISTS idx_documents_sample_id ON documents(sample_id);
 CREATE INDEX IF NOT EXISTS idx_documents_doc_type ON documents(doc_type);
+CREATE INDEX IF NOT EXISTS idx_documents_split ON documents(split);
 CREATE INDEX IF NOT EXISTS idx_documents_needs_review ON documents(needs_review);
+CREATE INDEX IF NOT EXISTS idx_documents_verification_status ON documents(verification_status);
 CREATE INDEX IF NOT EXISTS idx_invoices_invoice_date ON invoices(invoice_date);
 CREATE INDEX IF NOT EXISTS idx_invoices_seller_name ON invoices(seller_name);
 CREATE INDEX IF NOT EXISTS idx_invoices_currency ON invoices(currency);
+CREATE INDEX IF NOT EXISTS idx_invoices_math_reconciled ON invoices(math_reconciled);
+CREATE INDEX IF NOT EXISTS idx_invoices_total_amount ON invoices(total_amount);
 CREATE INDEX IF NOT EXISTS idx_line_items_doc_id ON line_items(doc_id);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id ON chat_messages(session_id);
 
