@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -18,6 +20,7 @@ from idp_analytics.analytics.llm_client import (
     MissingAPIKeyError,
     MockLLMClient,
     OpenAICompatibleLLMClient,
+    _should_omit_gemini_temperature,
     create_llm_client,
     is_missing_api_key,
     strip_markdown_fences,
@@ -30,6 +33,7 @@ from idp_analytics.analytics.text_to_sql import (
     validate_sql,
 )
 from idp_analytics.config import Settings
+from idp_analytics.schemas import ChartSpec
 from idp_analytics.storage.normalizer import normalize_receipt
 from idp_analytics.storage.postgres.database import get_engine, get_session, init_db
 from idp_analytics.storage.postgres.repository import upsert_batch
@@ -499,3 +503,148 @@ def test_chart_edge_cases_all_null_sparse_dates_temporal_boundaries_and_decimals
     assert _is_numeric_value(float("nan")) is False
     assert _is_numeric_value(float("inf")) is False
     assert _is_numeric_value(True) is False
+
+
+@pytest.mark.unit
+def test_ask_malformed_json_resilience_truncation_and_ast_edges(tmp_path: Path) -> None:
+    engine = init_db(get_engine(f"sqlite:///{tmp_path / 'gap_test.db'}"))
+    records = [
+        (
+            normalize_receipt(
+                f"train_{i}",
+                ["WALMART", "2026-02-10", "Bread", f"{i + 1}.00", "Total", f"{i + 1}.00"],
+                ["B-STORE_NAME", "B-DATE", "B-PROD_ITEM", "B-PROD_PRICE", "O", "B-TOTAL"],
+                source="wildreceipt",
+                filename=f"{i}.jpg",
+            ),
+            "train",
+        )
+        for i in range(5)
+    ]
+    with get_session(engine) as session:
+        upsert_batch(session, records)
+
+    # 1. ask() retries cleanly on empty / missing-sql JSON and succeeds on attempt 2
+    recovering_llm = MockLLMClient(
+        ["", {"sql": "SELECT COUNT(*) AS cnt FROM documents"}]
+    )
+    recovered = TextToSQLEngine(llm_client=recovering_llm, engine=engine).ask("Count?", max_retries=2)
+    assert recovered.error is None
+    assert recovered.attempts == 2
+    assert recovered.rows == [{"cnt": 5}]
+    assert "Error:" in recovering_llm.calls[1]["prompt"]
+
+    # 2. All attempts returning malformed JSON -> SQLQueryResult.error populated, no crash
+    bad_json_llm = MockLLMClient(['{"wrong_key": 1}', "not json"])
+    failed = TextToSQLEngine(llm_client=bad_json_llm, engine=engine).ask("Count?", max_retries=1)
+    assert failed.error is not None
+    assert failed.attempts == 2
+    assert failed.row_count == 0
+    assert failed.truncated is False
+
+    # 3. MissingAPIKeyError still raises immediately without wasting retries
+    keyless = create_llm_client(Settings(_env_file=None, llm_provider="gemini", llm_api_key=""))
+    with pytest.raises(MissingAPIKeyError):
+        TextToSQLEngine(llm_client=keyless, engine=engine).ask("Count?", max_retries=2)
+
+    # 4. max_rows truncation caps returned rows cleanly
+    capped = TextToSQLEngine(engine=engine, max_rows=3).execute_sql(
+        "SELECT doc_id, sample_id FROM documents ORDER BY sample_id"
+    )
+    assert capped.row_count == 3
+    assert capped.truncated is True
+    assert len(capped.rows) == 3
+
+    # 5. AST edge checks: generate_series blocked (both FROM and SELECT); comments & FROM-subqueries allowed
+    with pytest.raises(SQLValidationError, match="generate_series"):
+        validate_sql("SELECT * FROM generate_series(1, 1000000)")
+    with pytest.raises(SQLValidationError, match="generate_series"):
+        validate_sql("SELECT generate_series(1, 1000000)")
+    assert "SELECT 1" in validate_sql("-- leading comment\nSELECT 1")
+    assert "SELECT" in validate_sql("/* block comment */ SELECT doc_id FROM documents LIMIT 2")
+    assert "sub" in validate_sql("SELECT * FROM (SELECT doc_id FROM documents LIMIT 2) sub")
+
+    engine.dispose()
+
+
+@pytest.mark.unit
+def test_chart_more_corner_cases_gemini_temp_and_cli_exits(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Negative values force pie -> bar; bool columns stay categorical; single-row multi-KPI -> table
+    neg_res = SQLQueryResult(
+        columns=["status", "diff"],
+        rows=[{"status": "ok", "diff": 10.0}, {"status": "bad", "diff": -5.0}],
+        row_count=2,
+    )
+    neg_spec = build_chart_spec("breakdown percentage", neg_res, preferred_type="pie")
+    assert neg_spec is not None
+    assert neg_spec.chart_type == "bar"
+
+    bool_res = SQLQueryResult(
+        columns=["math_reconciled", "cnt"],
+        rows=[
+            {"math_reconciled": True, "cnt": 10},
+            {"math_reconciled": False, "cnt": 5},
+            {"math_reconciled": None, "cnt": 3},
+        ],
+        row_count=3,
+    )
+    bool_spec = build_chart_spec("share by math_reconciled", bool_res)
+    assert bool_spec is not None
+    assert bool_spec.chart_type == "pie"
+    assert bool_spec.x_column == "math_reconciled"
+
+    multi_kpi = SQLQueryResult(
+        columns=["receipts", "items"],
+        rows=[{"receipts": 10, "items": 50}],
+        row_count=1,
+    )
+    kpi_spec = build_chart_spec("Overall stats", multi_kpi)
+    assert kpi_spec is not None
+    assert kpi_spec.chart_type == "table"
+
+    # 2. Decimal values in ChartSpec.data serialize/round-trip as JSON numbers (not strings)
+    dec_res = SQLQueryResult(
+        columns=["store", "spend"],
+        rows=[{"store": "Walmart", "spend": Decimal("12.34")}],
+        row_count=1,
+    )
+    dec_spec = build_chart_spec("Spend", dec_res)
+    assert dec_spec is not None
+    reloaded = ChartSpec.model_validate_json(dec_spec.model_dump_json())
+    assert isinstance(reloaded.data[0]["spend"], float)
+    assert reloaded.data[0]["spend"] == pytest.approx(12.34)
+
+    # 3. Gemini 3.5+/4/helium/hydrogen temperature omission
+    assert _should_omit_gemini_temperature("gemini-3.5-flash-lite") is True
+    assert _should_omit_gemini_temperature("gemini-3.8-flash") is True
+    assert _should_omit_gemini_temperature("gemini-4-hydrogen") is True
+    assert _should_omit_gemini_temperature("gemini-helium") is True
+    assert _should_omit_gemini_temperature("gemini-3.1-flash-lite") is False
+
+    # 4. CLI exits non-zero cleanly on SQLValidationError and on exhausted ask() error
+    import scripts.ask_sql as ask_sql_cli
+
+    monkeypatch.setattr(sys, "argv", ["ask_sql.py", "--sql", "DELETE FROM documents"])
+    with pytest.raises(SystemExit) as sql_exit:
+        ask_sql_cli.main()
+    assert "SQL validation blocked" in str(sql_exit.value)
+
+    bad_engine = TextToSQLEngine(
+        llm_client=MockLLMClient(["bad json"]),
+        engine=init_db(get_engine("sqlite:///:memory:")),
+    )
+    monkeypatch.setattr(ask_sql_cli, "create_llm_client", lambda: bad_engine.llm_client)
+    monkeypatch.setattr(
+        ask_sql_cli,
+        "TextToSQLEngine",
+        lambda **kwargs: bad_engine,  # noqa: ARG005
+    )
+    monkeypatch.setattr(sys, "argv", ["ask_sql.py", "--question", "Any?", "--max-retries", "0"])
+    with pytest.raises(SystemExit) as q_exit:
+        ask_sql_cli.main()
+    assert q_exit.value.code == 1
+    out_payload = json.loads(capsys.readouterr().out)
+    assert out_payload["error"] is not None

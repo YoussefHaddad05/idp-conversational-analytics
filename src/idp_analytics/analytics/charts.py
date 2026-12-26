@@ -69,6 +69,17 @@ def _make_title(question: str, x_col: str | None, y_cols: list[str]) -> str:
     return "Query Results"
 
 
+def _normalize_chart_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Coerce finite Decimal values to float so ChartSpec JSON always keeps numbers numeric."""
+    return [
+        {
+            key: (float(val) if isinstance(val, Decimal) and val.is_finite() else val)
+            for key, val in row.items()
+        }
+        for row in rows
+    ]
+
+
 def build_chart_spec(
     question: str,
     result: SQLQueryResult,
@@ -83,8 +94,9 @@ def build_chart_spec(
     if len(result.rows) == 1 and len(result.columns) == 1:
         return None
 
+    normalized_rows = _normalize_chart_rows(result.rows)
     columns = list(result.columns)
-    col_values = {col: [row.get(col) for row in result.rows] for col in columns}
+    col_values = {col: [row.get(col) for row in normalized_rows] for col in columns}
 
     time_cols: list[str] = []
     num_cols: list[str] = []
@@ -106,14 +118,14 @@ def build_chart_spec(
     title = _make_title(question, None, num_cols)
 
     # Single-row multi-column aggregates -> tabular KPI/table view
-    if len(result.rows) == 1:
+    if len(normalized_rows) == 1:
         return ChartSpec(
             chart_type="table",
             title=title,
             x_column=None,
             y_columns=num_cols[:4],
             aggregation_note="Single-row summary table",
-            data=result.rows,
+            data=normalized_rows,
         )
 
     if preferred_type == "table":
@@ -123,7 +135,7 @@ def build_chart_spec(
             x_column=None,
             y_columns=num_cols[:4],
             aggregation_note="Tabular view",
-            data=result.rows,
+            data=normalized_rows,
         )
 
     use_temporal = False
@@ -144,18 +156,18 @@ def build_chart_spec(
             x_column=x_col,
             y_columns=y_cols,
             aggregation_note=f"Time series plotted along {x_col}",
-            data=result.rows,
+            data=normalized_rows,
         )
 
     if cat_cols and num_cols:
         x_col = cat_cols[0]
         primary_y = num_cols[0]
         non_negative = all(
-            (row.get(primary_y) or 0) >= 0 for row in result.rows if row.get(primary_y) is not None
+            (row.get(primary_y) or 0) >= 0 for row in normalized_rows if row.get(primary_y) is not None
         )
         wants_pie = preferred_type == "pie" or (
             preferred_type is None
-            and len(result.rows) <= 8
+            and len(normalized_rows) <= 8
             and non_negative
             and bool(_PIE_HINT_RE.search(question))
         )
@@ -166,7 +178,7 @@ def build_chart_spec(
                 x_column=x_col,
                 y_columns=[primary_y],
                 aggregation_note=f"Share breakdown of {primary_y} across {x_col}",
-                data=result.rows,
+                data=normalized_rows,
             )
 
         y_cols = num_cols[:4]
@@ -177,7 +189,7 @@ def build_chart_spec(
             x_column=x_col,
             y_columns=y_cols,
             aggregation_note=f"Grouped comparison by {x_col}",
-            data=result.rows,
+            data=normalized_rows,
         )
 
     if len(num_cols) >= 2 and not cat_cols:
@@ -190,7 +202,7 @@ def build_chart_spec(
             x_column=x_col,
             y_columns=[y_col],
             aggregation_note=f"Numeric correlation ({y_col} vs {x_col})",
-            data=result.rows,
+            data=normalized_rows,
         )
 
     return ChartSpec(
@@ -199,5 +211,5 @@ def build_chart_spec(
         x_column=None,
         y_columns=num_cols[:4],
         aggregation_note="Detail table (no numeric chart axis)",
-        data=result.rows,
+        data=normalized_rows,
     )

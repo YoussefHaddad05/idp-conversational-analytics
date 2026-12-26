@@ -12,7 +12,11 @@ import json
 import logging
 
 from idp_analytics.analytics.charts import build_chart_spec
-from idp_analytics.analytics.llm_client import MissingAPIKeyError, create_llm_client
+from idp_analytics.analytics.llm_client import (
+    LLMResponseFormatError,
+    MissingAPIKeyError,
+    create_llm_client,
+)
 from idp_analytics.analytics.text_to_sql import SQLValidationError, TextToSQLEngine
 
 
@@ -55,7 +59,7 @@ def main() -> None:
             used_provider = getattr(llm_client, "last_used_provider", None) or llm_client.provider
             used_model = getattr(llm_client, "last_used_model", None) or llm_client.model
             logging.info("Answered using %s/%s", used_provider, used_model)
-        except MissingAPIKeyError as exc:
+        except (MissingAPIKeyError, LLMResponseFormatError, RuntimeError) as exc:
             raise SystemExit(str(exc)) from exc
         question = args.question
 
@@ -65,12 +69,15 @@ def main() -> None:
         "attempts": result.attempts,
         "execution_ms": result.execution_ms,
         "row_count": result.row_count,
+        "truncated": result.truncated,
         "doc_ids": result.doc_ids[:20],
         "error": result.error,
         "rows": result.rows[:25],
         "chart_spec": chart.model_dump() if chart is not None else None,
     }
     print(json.dumps(payload, indent=2))
+    if result.error:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

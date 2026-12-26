@@ -13,7 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Engine, text
 from sqlglot import exp
 
-from idp_analytics.analytics.llm_client import LLMClient, strip_markdown_fences
+from idp_analytics.analytics.llm_client import (
+    LLMClient,
+    LLMResponseFormatError,
+    MissingAPIKeyError,
+    strip_markdown_fences,
+)
 from idp_analytics.storage.postgres.database import get_readonly_engine
 
 ALLOWED_ANALYTICS_TABLES = frozenset({"documents", "invoices", "line_items"})
@@ -65,6 +70,8 @@ _FORBIDDEN_FUNCTIONS = frozenset(
         "inet_server_addr",
         "current_setting",
         "set_config",
+        "generate_series",
+        "exploding_generate_series",
     }
 )
 
@@ -83,6 +90,7 @@ class SQLQueryResult(BaseModel):
     columns: list[str] = Field(default_factory=list)
     rows: list[dict[str, Any]] = Field(default_factory=list)
     row_count: int = 0
+    truncated: bool = False
     doc_ids: list[str] = Field(default_factory=list)
     attempts: int = 1
     execution_ms: float = 0.0
@@ -200,6 +208,14 @@ def validate_sql(sql: str) -> str:
             )
         if isinstance(node, exp.Select) and node.args.get("into") is not None:
             raise SQLValidationError("SELECT ... INTO is forbidden.")
+        if isinstance(node, (exp.Func, exp.Anonymous)):
+            fn_name = (
+                node.name.lower()
+                if isinstance(node, exp.Anonymous)
+                else node.sql_name().lower()
+            )
+            if fn_name in _FORBIDDEN_FUNCTIONS:
+                raise SQLValidationError(f"Function {fn_name!r} is blocked for safety.")
         if isinstance(node, exp.CTE) and node.alias_or_name:
             cte_names.add(node.alias_or_name.lower())
 
@@ -223,15 +239,6 @@ def validate_sql(sql: str) -> str:
                 raise SQLValidationError(
                     f"Table {table_name!r} is not in allowlist {sorted(ALLOWED_ANALYTICS_TABLES)}."
                 )
-
-        if isinstance(node, (exp.Func, exp.Anonymous)):
-            fn_name = (
-                node.name.lower()
-                if isinstance(node, exp.Anonymous)
-                else node.sql_name().lower()
-            )
-            if fn_name in _FORBIDDEN_FUNCTIONS:
-                raise SQLValidationError(f"Function {fn_name!r} is blocked for safety.")
 
     return cleaned
 
@@ -268,26 +275,67 @@ class TextToSQLEngine:
         llm_client: LLMClient | None = None,
         engine: Engine | None = None,
         schema_prompt: str | None = None,
+        max_rows: int = 500,
+        statement_timeout_ms: int = 10_000,
     ) -> None:
+        if max_rows <= 0:
+            raise ValueError(f"max_rows must be > 0, got {max_rows}")
+        if statement_timeout_ms <= 0:
+            raise ValueError(f"statement_timeout_ms must be > 0, got {statement_timeout_ms}")
         self.llm_client = llm_client
         self._engine = engine
         self.schema_prompt = schema_prompt or get_analytics_schema_prompt()
+        self.max_rows = max_rows
+        self.statement_timeout_ms = statement_timeout_ms
 
     def _get_engine(self) -> tuple[Engine, bool]:
         if self._engine is not None:
             return self._engine, False
         return get_readonly_engine(), True
 
-    def execute_sql(self, sql: str, *, question: str = "") -> SQLQueryResult:
-        """Validate `sql` and run it against the read-only engine."""
+    @staticmethod
+    def _run_cursor(conn: Any, validated_sql: str, limit: int) -> tuple[list[str], list[Any], bool]:
+        res = conn.execute(text(validated_sql))
+        try:
+            columns = list(res.keys())
+            raw_rows = res.fetchmany(limit + 1)
+        finally:
+            res.close()
+        truncated = len(raw_rows) > limit
+        if truncated:
+            raw_rows = raw_rows[:limit]
+        return columns, raw_rows, truncated
+
+    def execute_sql(
+        self,
+        sql: str,
+        *,
+        question: str = "",
+        max_rows: int | None = None,
+        statement_timeout_ms: int | None = None,
+    ) -> SQLQueryResult:
+        """Validate `sql` and run it against the read-only engine with row/timeout guards."""
+        limit = self.max_rows if max_rows is None else max_rows
+        timeout_ms = (
+            self.statement_timeout_ms if statement_timeout_ms is None else statement_timeout_ms
+        )
+        if limit <= 0:
+            raise ValueError(f"max_rows must be > 0, got {limit}")
+        if timeout_ms <= 0:
+            raise ValueError(f"statement_timeout_ms must be > 0, got {timeout_ms}")
+
         validated_sql = validate_sql(sql)
         engine, owns_engine = self._get_engine()
         t0 = time.perf_counter()
         try:
-            with engine.connect() as conn:
-                res = conn.execute(text(validated_sql))
-                columns = list(res.keys())
-                raw_rows = res.fetchall()
+            if engine.dialect.name == "postgresql":
+                with engine.begin() as conn:
+                    conn.execute(text("SET TRANSACTION READ ONLY"))
+                    conn.execute(text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
+                    columns, raw_rows, truncated = self._run_cursor(conn, validated_sql, limit)
+            else:
+                with engine.connect() as conn:
+                    columns, raw_rows, truncated = self._run_cursor(conn, validated_sql, limit)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         finally:
             if owns_engine:
@@ -317,6 +365,7 @@ class TextToSQLEngine:
             columns=columns,
             rows=rows,
             row_count=len(rows),
+            truncated=truncated,
             doc_ids=doc_ids,
             attempts=1,
             execution_ms=elapsed_ms,
@@ -332,11 +381,12 @@ class TextToSQLEngine:
         if self.llm_client is None:
             raise RuntimeError("TextToSQLEngine requires `llm_client` for natural-language ask().")
         prompt_parts = [f"Question: {question}"]
-        if prior_sql and prior_error:
+        if prior_error:
+            if prior_sql:
+                prompt_parts.append(f"Previous SQL failed:\n{prior_sql}")
             prompt_parts.append(
-                f"Previous SQL failed:\n{prior_sql}\n\n"
                 f"Error:\n{prior_error}\n\n"
-                "Fix the SQL query so it executes cleanly under the allowed PostgreSQL schema."
+                "Fix the response so it returns valid JSON containing a safe PostgreSQL SELECT query."
             )
         prompt_parts.append('Respond with JSON: {"sql": "<SELECT query>"}')
         payload = self.llm_client.generate_json(
@@ -348,25 +398,29 @@ class TextToSQLEngine:
         return payload.sql
 
     def ask(self, question: str, *, max_retries: int = 2) -> SQLQueryResult:
-        """Generate SQL from `question`, retry on validation/DB error up to `max_retries`."""
+        """Generate SQL from `question`, retry on formatting/validation/DB error up to `max_retries`."""
         if max_retries < 0:
             raise ValueError(f"max_retries must be >= 0, got {max_retries}")
+        if self.llm_client is None:
+            raise RuntimeError("TextToSQLEngine requires `llm_client` for natural-language ask().")
 
         last_sql = ""
         last_error = ""
         total_attempts = 1 + max_retries
 
         for attempt in range(1, total_attempts + 1):
-            candidate_sql = self._generate_candidate_sql(
-                question,
-                prior_sql=last_sql or None,
-                prior_error=last_error or None,
-            )
-            last_sql = _clean_sql_text(candidate_sql)
             try:
+                candidate_sql = self._generate_candidate_sql(
+                    question,
+                    prior_sql=last_sql or None,
+                    prior_error=last_error or None,
+                )
+                last_sql = _clean_sql_text(candidate_sql)
                 result = self.execute_sql(last_sql, question=question)
                 return result.model_copy(update={"attempts": attempt})
-            except Exception as exc:
+            except MissingAPIKeyError:
+                raise
+            except (LLMResponseFormatError, Exception) as exc:
                 last_error = str(exc)
 
         return SQLQueryResult(
@@ -375,6 +429,7 @@ class TextToSQLEngine:
             columns=[],
             rows=[],
             row_count=0,
+            truncated=False,
             doc_ids=[],
             attempts=total_attempts,
             execution_ms=0.0,
