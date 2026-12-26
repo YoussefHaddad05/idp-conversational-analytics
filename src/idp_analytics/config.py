@@ -211,6 +211,8 @@ class Settings(BaseSettings):
     llm_model: str = "gemini-2.5-flash"
     llm_api_key: str = ""
     llm_base_url: str = ""
+    llm_timeout_seconds: float = 60.0
+    llm_fallback_models: str = ""
     llm_fallback_provider: str = ""
     llm_fallback_model: str = ""
     llm_fallback_api_key: str = ""

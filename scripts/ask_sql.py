@@ -52,6 +52,9 @@ def main() -> None:
             llm_client = create_llm_client()
             engine = TextToSQLEngine(llm_client=llm_client)
             result = engine.ask(args.question, max_retries=args.max_retries)
+            used_provider = getattr(llm_client, "last_used_provider", None) or llm_client.provider
+            used_model = getattr(llm_client, "last_used_model", None) or llm_client.model
+            logging.info("Answered using %s/%s", used_provider, used_model)
         except MissingAPIKeyError as exc:
             raise SystemExit(str(exc)) from exc
         question = args.question

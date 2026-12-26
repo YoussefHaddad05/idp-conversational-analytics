@@ -348,4 +348,81 @@ def test_llm_fallback_opt_in_and_runtime_recovery(caplog: pytest.LogCaptureFixtu
     assert text == "Fallback RAG answer [Source 1]."
     assert len(failing_primary.calls) == 2
     assert len(healthy_fallback.calls) == 2
-    assert "retrying once on fallback" in caplog.text
+    assert client.last_used_provider == "ollama"
+    assert client.last_used_model == "qwen3:8b"
+    assert "falling back to ollama/qwen3:8b" in caplog.text
+
+
+@pytest.mark.unit
+def test_llm_fallback_chain_parsing_dedup_multi_hop_and_exhaustion(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Empty LLM_FALLBACK_MODELS returns primary directly
+    direct = create_llm_client(
+        Settings(
+            _env_file=None,
+            llm_provider="gemini",
+            llm_model="gemini-3.5-flash-lite",
+            llm_api_key="dummy-key",
+            llm_fallback_models="",
+        )
+    )
+    assert isinstance(direct, GeminiLLMClient)
+    assert not isinstance(direct, FallbackLLMClient)
+
+    # Mixed provider:model + bare model inheriting llm_provider + deduplication + Ollama timeout
+    wrapped = create_llm_client(
+        Settings(
+            _env_file=None,
+            llm_provider="gemini",
+            llm_model="gemini-3.5-flash-lite",
+            llm_api_key="dummy-key",
+            llm_timeout_seconds=45.0,
+            llm_fallback_models=(
+                "gemini:gemini-3.5-flash-lite, gemini-3.1-flash-lite, "
+                "gemini:gemini-3.1-flash-lite, ollama:qwen3:8b"
+            ),
+            ollama_base_url="http://localhost:11434",
+        )
+    )
+    assert isinstance(wrapped, FallbackLLMClient)
+    assert [(c.provider, c.model) for c in wrapped.clients] == [
+        ("gemini", "gemini-3.5-flash-lite"),
+        ("gemini", "gemini-3.1-flash-lite"),
+        ("ollama", "qwen3:8b"),
+    ]
+    assert wrapped.clients[0].timeout_seconds == pytest.approx(45.0)
+    assert wrapped.clients[2].timeout_seconds == pytest.approx(120.0)
+
+    # Multi-hop failover: 503 -> 429 -> success on hop 3
+    c1 = MockLLMClient(
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("503 UNAVAILABLE")),
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+    )
+    c2 = MockLLMClient(
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("429 RESOURCE_EXHAUSTED")),
+        provider="gemini",
+        model="gemini-3.1-flash-lite",
+    )
+    c3 = MockLLMClient(
+        '{"intent": "sql", "score": 0.95}',
+        provider="ollama",
+        model="qwen3:8b",
+    )
+    chain = FallbackLLMClient(clients=[c1, c2, c3])
+    with caplog.at_level("WARNING"):
+        parsed = chain.generate_json("route", response_model=_RoutePayload)
+    assert isinstance(parsed, _RoutePayload)
+    assert parsed.intent == "sql"
+    assert chain.last_used_provider == "ollama"
+    assert chain.last_used_model == "qwen3:8b"
+    assert len(c1.calls) == 1 and len(c2.calls) == 1 and len(c3.calls) == 1
+
+    # Exhausted chain raises a clear error naming all attempted models
+    exhausted = FallbackLLMClient(clients=[c1, c2])
+    with pytest.raises(RuntimeError, match="gemini/gemini-3.5-flash-lite") as exc_info:
+        exhausted.generate_text("hello")
+    msg = str(exc_info.value)
+    assert "gemini/gemini-3.1-flash-lite" in msg
+    assert "All 2 LLM clients failed" in msg
