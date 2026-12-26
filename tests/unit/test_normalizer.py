@@ -314,3 +314,44 @@ def test_mismatch_on_line_prices():
     )
     assert r.line_items_sum == 11 and not r.math_reconciled and r.needs_review
     assert "LINE_PRICE_MISMATCH" in r.anomaly_flags
+
+
+def test_store_name_dedup_and_date_year_bounds():
+    from datetime import date
+
+    # Case-insensitive span dedup + consecutive-word dedup preserving first-seen casing
+    r1 = normalize_receipt(
+        "S1",
+        ["Applebee's", "APPLEBEE'S", "NEIGHBORHOODGRILL&BAR", "05/10/2074", "10.00"],
+        ["B-STORE_NAME", "B-STORE_NAME", "B-STORE_NAME", "B-DATE", "B-TOTAL"],
+    )
+    assert r1.seller_name == "Applebee's NEIGHBORHOODGRILL&BAR"
+    # Future OCR date 2074 rejected cleanly -> MISSING_DATE
+    assert r1.invoice_date is None
+    assert "MISSING_DATE" in r1.anomaly_flags
+
+    r2 = normalize_receipt(
+        "S2",
+        ["Walmart", "Walmart", "09/09/89", "10.00"],
+        ["B-STORE_NAME", "B-STORE_NAME", "B-DATE", "B-TOTAL"],
+    )
+    assert r2.seller_name == "Walmart"
+    assert r2.invoice_date == date(1989, 9, 9)
+    assert "MISSING_DATE" not in r2.anomaly_flags
+
+    # Distinct spans remain joined; vintage 1997 remains valid
+    r3 = normalize_receipt(
+        "S3",
+        ["Berghotel", "GrosseScheidegg", "06/02/97", "54.50"],
+        ["B-STORE_NAME", "B-STORE_NAME", "B-DATE", "B-TOTAL"],
+    )
+    assert r3.seller_name == "Berghotel GrosseScheidegg"
+    assert r3.invoice_date == date(1997, 6, 2)
+
+    # Single span containing internal duplicate words also collapses cleanly
+    r4 = normalize_receipt(
+        "S4",
+        ["Walmart", "Walmart", "10.00"],
+        ["B-STORE_NAME", "I-STORE_NAME", "B-TOTAL"],
+    )
+    assert r4.seller_name == "Walmart"

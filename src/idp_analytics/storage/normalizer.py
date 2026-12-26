@@ -26,6 +26,7 @@ from idp_analytics.storage.receipt_spans import (
 )
 
 RECEIPT_NAMESPACE = UUID("79a13d24-5df6-47ca-9079-6d1cb2bfc081")
+_MIN_RECEIPT_YEAR = 1980
 FINANCIAL = ("SUBTOTAL", "TAX", "TIPS", "TOTAL")
 CONTEXT = re.compile(
     r"change|cash|visa|mastercard|amex|tender|swiped|balance\s*due|"
@@ -105,6 +106,46 @@ def _parse_temporal(value, formats):
     return None
 
 
+def _parse_receipt_date(value: str) -> datetime | None:
+    parsed = _parse_temporal(
+        value,
+        (
+            "%Y-%m-%d",
+            "%Y/%m/%d",
+            "%m/%d/%Y",
+            "%d/%m/%Y",
+            "%m/%d/%y",
+            "%d-%m-%Y",
+            "%d %b %Y",
+            "%b %d, %Y",
+        ),
+    )
+    if parsed is None:
+        return None
+    max_year = datetime.now(UTC).year + 1
+    if not (_MIN_RECEIPT_YEAR <= parsed.year <= max_year):
+        return None
+    return parsed
+
+
+def _assemble_store_name(spans: Sequence[Span]) -> str | None:
+    seen_spans: set[str] = set()
+    unique_spans: list[str] = []
+    for span in spans:
+        cleaned = " ".join(span.text.split())
+        key = cleaned.lower()
+        if cleaned and key not in seen_spans:
+            seen_spans.add(key)
+            unique_spans.append(cleaned)
+    if not unique_spans:
+        return None
+    words: list[str] = []
+    for word in " ".join(unique_spans).split():
+        if not words or word.lower() != words[-1].lower():
+            words.append(word)
+    return " ".join(words) or None
+
+
 def _best(options):
     return max(
         options,
@@ -181,19 +222,7 @@ def normalize_receipt(
     def text(key):
         return " ".join(s.text for s in by_field[key])
 
-    date = _parse_temporal(
-        text("DATE"),
-        (
-            "%Y-%m-%d",
-            "%Y/%m/%d",
-            "%m/%d/%Y",
-            "%d/%m/%Y",
-            "%m/%d/%y",
-            "%d-%m-%Y",
-            "%d %b %Y",
-            "%b %d, %Y",
-        ),
-    )
+    date = _parse_receipt_date(text("DATE"))
     time = _parse_temporal(
         text("TIME").upper().replace(" ", ""), ("%H:%M:%S", "%H:%M", "%I:%M%p", "%I:%M:%S%p")
     )
@@ -357,7 +386,7 @@ def normalize_receipt(
         raw_text=" ".join(tokens),
         source=source,
         extraction_model=extraction_model,
-        seller_name=text("STORE_NAME") or None,
+        seller_name=_assemble_store_name(by_field["STORE_NAME"]),
         seller_address=text("STORE_ADDR") or None,
         seller_phone=text("TEL") or None,
         invoice_date=date.date() if date else None,
