@@ -225,6 +225,7 @@ class Settings(BaseSettings):
 
     ocr_engine: str = "paddleocr"
     ocr_fallback_engine: str = "easyocr"
+    paddle_pdx_cache_home: str | None = None
     hf_token: str | None = None
 
 
