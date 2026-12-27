@@ -305,6 +305,7 @@ export interface BenchmarksResponse {
 export interface DocumentFilterParams {
   needs_review?: boolean;
   split?: string;
+  source?: string;
   seller_name?: string;
   anomaly_flag?: string;
   currency?: string;

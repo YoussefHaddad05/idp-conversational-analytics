@@ -149,8 +149,11 @@ export default function UploadPage() {
 
       {ocrAvailable === false ? (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
-          Local OCR engine reports unavailable (`ocr.available = false`). Digital PDFs will still
-          ingest via PyMuPDF, while scanned images may return HTTP 503.
+          Local OCR engine reports unavailable (
+          <code className="rounded bg-amber-100 px-1 py-0.5 font-mono text-xs">
+            ocr.available = false
+          </code>
+          ). Digital PDFs will still ingest via PyMuPDF, while scanned images may return HTTP 503.
         </div>
       ) : null}
 

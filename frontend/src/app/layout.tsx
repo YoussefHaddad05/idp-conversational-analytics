@@ -5,7 +5,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "DocuMind AI — Receipt IDP & Conversational Analytics",
   description:
-    "Intelligent Document Processing, HITL review, 6-model NER benchmarks, and hybrid Text-to-SQL + RAG analytics.",
+    "Intelligent Document Processing, HITL review, 5-model NER benchmarks, and hybrid Text-to-SQL + RAG analytics.",
 };
 
 export default function RootLayout({

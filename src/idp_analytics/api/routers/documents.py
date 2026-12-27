@@ -30,6 +30,7 @@ def list_documents(
     container: ContainerDep,
     needs_review: bool | None = Query(default=None),
     split: str | None = Query(default=None),
+    source: str | None = Query(default=None),
     seller_name: str | None = Query(default=None),
     anomaly_flag: str | None = Query(default=None),
     currency: str | None = Query(default=None),
@@ -42,6 +43,7 @@ def list_documents(
     return container.doc_repo.list_documents(
         needs_review=needs_review,
         split=split,
+        source=source,
         seller_name=seller_name,
         anomaly_flag=anomaly_flag,
         currency=currency,

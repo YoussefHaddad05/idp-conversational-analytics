@@ -330,6 +330,46 @@ export default function ChatPage() {
   );
 }
 
+const INLINE_MD_RE = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\*[^*\n]+\*)/g;
+
+function renderInlineMarkdown(text: string): React.ReactNode {
+  return text.split("\n").map((line, lineIdx, allLines) => {
+    const tokens = line.split(INLINE_MD_RE);
+    return (
+      <span key={lineIdx}>
+        {tokens.map((part, partIdx) => {
+          if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+            return (
+              <strong key={partIdx} className="font-semibold text-slate-900">
+                {part.slice(2, -2)}
+              </strong>
+            );
+          }
+          if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+            return (
+              <code
+                key={partIdx}
+                className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-xs text-slate-900"
+              >
+                {part.slice(1, -1)}
+              </code>
+            );
+          }
+          if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+            return (
+              <em key={partIdx} className="italic text-slate-700">
+                {part.slice(1, -1)}
+              </em>
+            );
+          }
+          return <span key={partIdx}>{part}</span>;
+        })}
+        {lineIdx < allLines.length - 1 ? "\n" : null}
+      </span>
+    );
+  });
+}
+
 function AssistantTurnCard({ turn }: { turn: DisplayTurn }) {
   const [showSql, setShowSql] = useState(false);
 
@@ -348,7 +388,7 @@ function AssistantTurnCard({ turn }: { turn: DisplayTurn }) {
       ) : null}
 
       <div className="whitespace-pre-wrap text-sm leading-relaxed text-slate-800">
-        {turn.content}
+        {renderInlineMarkdown(turn.content)}
       </div>
 
       {turn.chartSpec ? <ChartRenderer spec={turn.chartSpec} /> : null}
