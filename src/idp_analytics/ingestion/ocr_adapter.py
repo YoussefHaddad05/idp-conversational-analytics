@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from idp_analytics.config import Settings, get_settings
 from idp_analytics.data.reading_order import sort_reading_order
@@ -243,10 +243,18 @@ class OCRAdapter:
 
     def extract_bytes(self, image_bytes: bytes) -> OCRPageResult:
         """Decode image bytes safely and run OCR extraction."""
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            return self.extract_image(img)
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as img:
+                img.load()
+                return self.extract_image(img)
+        except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+            raise ValueError("Invalid or corrupted image file.") from exc
 
     def extract_path(self, image_path: str | Path) -> OCRPageResult:
         """Load image from path and run OCR extraction."""
-        with Image.open(image_path) as img:
-            return self.extract_image(img)
+        try:
+            with Image.open(image_path) as img:
+                img.load()
+                return self.extract_image(img)
+        except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+            raise ValueError("Invalid or corrupted image file.") from exc

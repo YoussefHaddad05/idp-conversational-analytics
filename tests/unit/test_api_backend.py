@@ -29,7 +29,7 @@ from idp_analytics.ingestion.ner_runner import LocalNERRunner, list_available_mo
 from idp_analytics.ingestion.ocr_adapter import OCRAdapter, OCRUnavailableError
 from idp_analytics.ingestion.service import DocumentIngestionService
 from idp_analytics.storage.chroma.store import RetrievedChunk
-from idp_analytics.storage.normalizer import normalize_receipt
+from idp_analytics.storage.normalizer import NormalizedReceipt, normalize_receipt
 from idp_analytics.storage.postgres.chat_repository import ChatRepository
 from idp_analytics.storage.postgres.document_repository import (
     DocumentRepository,
@@ -92,6 +92,9 @@ class _FakeVectorStore:
         for rec in records:
             ids.extend(self.index_document(rec))
         return ids
+
+    def delete_document(self, doc_id: str) -> None:
+        self.docs.pop(str(doc_id), None)
 
     def search(
         self,
@@ -329,6 +332,23 @@ def test_documents_list_detail_image_security_and_review_sync(tmp_path: Path) ->
         assert updated["status"] == "verified"
         assert "MATH_MISMATCH" not in updated["anomaly_flags"]
         assert len(container.vector_store.indexed) == indexed_before + 1
+        reindexed = container.vector_store.indexed[-1]
+        assert isinstance(reindexed, NormalizedReceipt)
+        assert reindexed.sample_id == "SEED_001"
+        assert reindexed.math_reconciled is True
+        assert len(reindexed.line_items) == 1
+        assert reindexed.line_items[0].description == "Espresso"
+
+        # Deleting a non-upload record must NOT unlink external files
+        raw_sentinel = tmp_path / "raw_keep.jpeg"
+        raw_sentinel.write_bytes(b"RAWDATA")
+        del_seed = client.delete(f"/api/documents/{seed1_id}")
+        assert del_seed.status_code == 200
+        assert del_seed.json()["deleted"] is True
+        assert raw_sentinel.exists()
+        assert client.get(f"/api/documents/{seed1_id}").status_code == 404
+        assert client.delete(f"/api/documents/{seed1_id}").status_code == 404
+        assert client.delete("/api/documents/not-a-uuid").status_code == 422
     finally:
         container.close()
 
@@ -382,7 +402,50 @@ def test_upload_digital_pdf_image_ocr_error_and_ingest_tokens(
         )
         assert bad_resp.status_code == 400
 
-        # 5. OCRUnavailableError -> 503
+        # 5. Corrupted JPEG and corrupted PDF -> 422 (never 500)
+        corrupt_jpg = client.post(
+            "/api/documents/upload",
+            files={"file": ("corrupt.jpeg", b"NOT_A_JPEG_BYTES", "image/jpeg")},
+        )
+        assert corrupt_jpg.status_code == 422
+
+        corrupt_pdf = client.post(
+            "/api/documents/upload",
+            files={"file": ("corrupt.pdf", b"%PDF-corrupt", "application/pdf")},
+        )
+        assert corrupt_pdf.status_code == 422
+
+        # 6. Oversized upload (> 10 MB) -> 413
+        oversized = client.post(
+            "/api/documents/upload",
+            files={"file": ("huge.pdf", b"0" * (10 * 1024 * 1024 + 1), "application/pdf")},
+        )
+        assert oversized.status_code == 413
+
+        # 7. DELETE removes uploaded file strictly inside data/uploads/ (when under data/uploads) + DB/vector
+        del_img = client.delete(f"/api/documents/{img_doc['doc_id']}")
+        assert del_img.status_code == 200
+        assert del_img.json() == {"deleted": True, "doc_id": img_doc["doc_id"]}
+        assert client.get(f"/api/documents/{img_doc['doc_id']}").status_code == 404
+        assert client.delete(f"/api/documents/{img_doc['doc_id']}").status_code == 404
+
+        # Verify _unlink_if_uploaded_file deletes strictly under project data/uploads/
+        from idp_analytics.config import resolve_path
+        from idp_analytics.storage.postgres.document_repository import _unlink_if_uploaded_file
+
+        uploads_dir = resolve_path("data/uploads")
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        temp_up = uploads_dir / "_unit_test_delete_guard.png"
+        temp_up.write_bytes(b"png")
+        _unlink_if_uploaded_file("data/uploads/_unit_test_delete_guard.png")
+        assert not temp_up.exists()
+
+        outside_file = tmp_path / "outside_keep.png"
+        outside_file.write_bytes(b"keep")
+        _unlink_if_uploaded_file(str(outside_file))
+        assert outside_file.exists()
+
+        # 8. OCRUnavailableError -> 503
         monkeypatch.setattr(
             container.ingestion_service,
             "ocr_adapter",

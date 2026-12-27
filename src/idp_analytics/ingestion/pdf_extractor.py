@@ -34,11 +34,16 @@ def extract_pdf(
     except ImportError as exc:  # pragma: no cover - runtime environment safeguard
         raise RuntimeError("PyMuPDF (pymupdf) is required for PDF ingestion.") from exc
 
-    doc = (
-        fitz.open(stream=source, filetype="pdf")
-        if isinstance(source, (bytes, bytearray))
-        else fitz.open(str(source))
-    )
+    file_data_err = getattr(fitz, "FileDataError", RuntimeError)
+    try:
+        doc = (
+            fitz.open(stream=source, filetype="pdf")
+            if isinstance(source, (bytes, bytearray))
+            else fitz.open(str(source))
+        )
+    except (file_data_err, RuntimeError, OSError, ValueError) as exc:
+        raise ValueError("Invalid or corrupted PDF file.") from exc
+
     try:
         all_tokens: list[str] = []
         all_bboxes: list[list[int]] = []
@@ -46,44 +51,47 @@ def extract_pdf(
         all_pages: list[int] = []
         rendered_pages: list[bytes] = []
 
-        total_pages = min(len(doc), max_pages)
-        for page_idx in range(total_pages):
-            page = doc[page_idx]
-            rect = page.rect
-            width = float(rect.width) if rect.width > 0 else 1.0
-            height = float(rect.height) if rect.height > 0 else 1.0
-            raw_words = page.get_text("words") or []
+        try:
+            total_pages = min(len(doc), max_pages)
+            for page_idx in range(total_pages):
+                page = doc[page_idx]
+                rect = page.rect
+                width = float(rect.width) if rect.width > 0 else 1.0
+                height = float(rect.height) if rect.height > 0 else 1.0
+                raw_words = page.get_text("words") or []
 
-            page_tokens: list[str] = []
-            page_boxes: list[list[float]] = []
-            for entry in raw_words:
-                if len(entry) < 5:
-                    continue
-                x0, y0, x1, y1, text = entry[:5]
-                cleaned = str(text).strip()
-                if not cleaned:
-                    continue
-                page_tokens.append(cleaned)
-                page_boxes.append([float(x0), float(y0), float(x1), float(y1)])
+                page_tokens: list[str] = []
+                page_boxes: list[list[float]] = []
+                for entry in raw_words:
+                    if len(entry) < 5:
+                        continue
+                    x0, y0, x1, y1, text = entry[:5]
+                    cleaned = str(text).strip()
+                    if not cleaned:
+                        continue
+                    page_tokens.append(cleaned)
+                    page_boxes.append([float(x0), float(y0), float(x1), float(y1)])
 
-            if page_tokens:
-                sorted_doc = sort_reading_order(
-                    page_tokens,
-                    page_boxes,
-                    line_y_tolerance=line_y_tolerance,
-                    bbox_scale=1000,
-                    image_size=(width, height),
-                    already_normalized=False,
-                )
-                all_tokens.extend(sorted_doc.tokens)
-                all_bboxes.extend(sorted_doc.bboxes)
-                all_confs.extend([1.0] * len(sorted_doc.tokens))
-                all_pages.extend([page_idx + 1] * len(sorted_doc.tokens))
+                if page_tokens:
+                    sorted_doc = sort_reading_order(
+                        page_tokens,
+                        page_boxes,
+                        line_y_tolerance=line_y_tolerance,
+                        bbox_scale=1000,
+                        image_size=(width, height),
+                        already_normalized=False,
+                    )
+                    all_tokens.extend(sorted_doc.tokens)
+                    all_bboxes.extend(sorted_doc.bboxes)
+                    all_confs.extend([1.0] * len(sorted_doc.tokens))
+                    all_pages.extend([page_idx + 1] * len(sorted_doc.tokens))
 
-            # Always rasterize page 1 (or any scanned page) for LayoutLMv3 or OCR fallback.
-            if page_idx == 0 or not page_tokens:
-                pix = page.get_pixmap(dpi=render_dpi, alpha=False)
-                rendered_pages.append(pix.tobytes("png"))
+                # Always rasterize page 1 (or any scanned page) for LayoutLMv3 or OCR fallback.
+                if page_idx == 0 or not page_tokens:
+                    pix = page.get_pixmap(dpi=render_dpi, alpha=False)
+                    rendered_pages.append(pix.tobytes("png"))
+        except (file_data_err, RuntimeError, OSError) as exc:
+            raise ValueError("Invalid or corrupted PDF file.") from exc
 
         if all_tokens:
             return PDFExtractionResult(

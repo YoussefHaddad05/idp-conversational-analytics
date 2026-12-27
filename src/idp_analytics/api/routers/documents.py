@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
@@ -22,6 +22,7 @@ from idp_analytics.schemas import (
 )
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 @router.get("", response_model=DocumentListResponse)
@@ -98,6 +99,22 @@ def review_document(
     return updated
 
 
+@router.delete("/{doc_id}")
+def delete_document(
+    doc_id: str,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Delete a document from PostgreSQL, ChromaDB, and `data/uploads/` when uploaded."""
+    canonical_id = parse_uuid_or_raise(doc_id, "doc_id")
+    deleted = container.doc_repo.delete_document(
+        canonical_id,
+        vector_store=container.vector_store,
+    )
+    if not deleted:
+        raise ResourceNotFoundError(f"Document '{canonical_id}' not found.")
+    return {"deleted": True, "doc_id": canonical_id}
+
+
 @router.post("/upload", response_model=DocumentUploadResponse, status_code=201)
 async def upload_document(
     file: Annotated[UploadFile, File(...)],
@@ -106,7 +123,9 @@ async def upload_document(
     doc_type: Annotated[Literal["invoice", "receipt", "report"], Form()] = "receipt",
 ) -> DocumentUploadResponse:
     """Upload a receipt image or PDF, run OCR/PDF extraction + NER + normalization, and index."""
-    raw_bytes = await file.read()
+    raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds the 10 MB limit.")
     try:
         detail = container.ingestion_service.ingest_file(
             raw_bytes,

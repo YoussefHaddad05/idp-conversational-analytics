@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Engine, delete, func, or_, select
+from sqlalchemy import Engine, cast, delete, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session, selectinload
 
 from idp_analytics.config import resolve_path
@@ -17,12 +18,12 @@ from idp_analytics.schemas import (
     DocumentListItem,
     DocumentListResponse,
     DocumentReviewRequest,
-    ExtractedInvoice,
     ExtractedLineItem,
     LineItemOut,
 )
+from idp_analytics.storage.normalizer import NormalizedReceipt
 from idp_analytics.storage.postgres.database import get_session
-from idp_analytics.storage.postgres.models import Document, Invoice, LineItem
+from idp_analytics.storage.postgres.models import Document, Invoice, LineItem, ReceiptIngestionLog
 from idp_analytics.storage.postgres.repository import (
     get_anomaly_breakdown,
     get_db_summary,
@@ -129,15 +130,45 @@ def _to_detail_response(doc: Document) -> DocumentDetailResponse:
     )
 
 
-def _to_extracted_invoice(doc: Document) -> ExtractedInvoice:
+def _unlink_if_uploaded_file(filename: str | None) -> None:
+    """Remove local upload artifact only when strictly inside project `data/uploads/`."""
+    if not filename or not str(filename).strip():
+        return
+    raw = str(filename).strip().replace("\\", "/")
+    if raw.startswith("/") or ".." in Path(raw).parts:
+        return
+    uploads_root = resolve_path("data/uploads").resolve()
+    candidates = [resolve_path(raw), uploads_root / Path(raw).name]
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_relative_to(uploads_root) and resolved.is_file():
+            resolved.unlink(missing_ok=True)
+            return
+
+
+def _to_normalized_receipt(doc: Document) -> NormalizedReceipt:
     inv = doc.invoice
     doc_type = doc.doc_type if doc.doc_type in ("invoice", "receipt", "report") else "receipt"
     source = doc.source if doc.source in ("wildreceipt", "upload") else "upload"
     status = (
         doc.status if doc.status in ("processed", "needs_review", "verified", "failed") else "processed"
     )
-    return ExtractedInvoice(
-        doc_id=doc.doc_id,
+    verification = (
+        doc.verification_status
+        if doc.verification_status in ("VERIFIED", "UNVERIFIED")
+        else "UNVERIFIED"
+    )
+    recheck = (
+        doc.ocr_recheck
+        if doc.ocr_recheck in ("NOT_REQUIRED", "UNAVAILABLE", "FAILED", "COMPLETED")
+        else "NOT_REQUIRED"
+    )
+    return NormalizedReceipt(
+        doc_id=str(doc.doc_id),
+        sample_id=doc.sample_id or str(doc.doc_id),
         filename=doc.filename,
         doc_type=doc_type,  # type: ignore[arg-type]
         source=source,  # type: ignore[arg-type]
@@ -157,6 +188,10 @@ def _to_extracted_invoice(doc: Document) -> ExtractedInvoice:
         tip_amount=inv.tip_amount if inv else None,
         discount_amount=inv.discount_amount if inv else None,
         total_amount=inv.total_amount if inv else None,
+        estimated_total=inv.estimated_total if inv else None,
+        line_items_sum=inv.line_items_sum if inv else None,
+        reconciliation_diff=inv.reconciliation_diff if inv else None,
+        math_reconciled=inv.math_reconciled if inv else None,
         currency=inv.currency if inv else None,
         payment_terms=inv.payment_terms if inv else None,
         line_items=[
@@ -175,6 +210,10 @@ def _to_extracted_invoice(doc: Document) -> ExtractedInvoice:
         avg_confidence=float(doc.avg_confidence or 0.0),
         needs_review=bool(doc.needs_review),
         status=status,  # type: ignore[arg-type]
+        verification_status=verification,  # type: ignore[arg-type]
+        anomaly_flags=[str(f) for f in (doc.anomaly_flags or [])],
+        corrections=[str(c) for c in (doc.corrections or [])],
+        ocr_recheck=recheck,  # type: ignore[arg-type]
     )
 
 
@@ -280,7 +319,9 @@ class DocumentRepository:
                     )
                 )
             if anomaly_flag and anomaly_flag.strip() and dialect == "postgresql":
-                stmt = stmt.where(Document.anomaly_flags.contains([anomaly_flag.strip()]))
+                stmt = stmt.where(
+                    cast(Document.anomaly_flags, JSONB).contains([anomaly_flag.strip()])
+                )
 
             if anomaly_flag and anomaly_flag.strip() and dialect != "postgresql":
                 target_flag = anomaly_flag.strip()
@@ -367,7 +408,7 @@ class DocumentRepository:
         if doc_uuid is None:
             return None
 
-        extracted_for_chroma: ExtractedInvoice | None = None
+        receipt_for_chroma: NormalizedReceipt | None = None
         result: DocumentDetailResponse | None = None
 
         with get_session(self._engine) as session:
@@ -455,12 +496,41 @@ class DocumentRepository:
             session.refresh(inv)
             result = _to_detail_response(doc)
             if vector_store is not None:
-                extracted_for_chroma = _to_extracted_invoice(doc)
+                receipt_for_chroma = _to_normalized_receipt(doc)
 
-        if vector_store is not None and extracted_for_chroma is not None:
-            vector_store.index_document(extracted_for_chroma)
+        if vector_store is not None and receipt_for_chroma is not None:
+            vector_store.index_document(receipt_for_chroma)
 
         return result
+
+    def delete_document(
+        self,
+        doc_id: str,
+        *,
+        vector_store: Any | None = None,
+    ) -> bool:
+        """Delete a document from PostgreSQL, ChromaDB, and local `data/uploads/`."""
+        doc_uuid = _parse_uuid(doc_id)
+        if doc_uuid is None:
+            return False
+
+        filename_to_clean: str | None = None
+        with get_session(self._engine) as session:
+            doc = session.get(Document, doc_uuid)
+            if doc is None:
+                return False
+            filename_to_clean = doc.filename
+            session.execute(
+                delete(ReceiptIngestionLog).where(ReceiptIngestionLog.doc_id == doc_uuid)
+            )
+            session.delete(doc)
+            session.flush()
+
+        if vector_store is not None:
+            vector_store.delete_document(str(doc_uuid))
+
+        _unlink_if_uploaded_file(filename_to_clean)
+        return True
 
     def get_analytics_summary(self) -> AnalyticsSummaryResponse:
         """Return DB counts, reconciliation breakdown, top stores, anomalies, and currencies."""
