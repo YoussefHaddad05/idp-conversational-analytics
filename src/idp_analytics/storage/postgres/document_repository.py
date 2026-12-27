@@ -279,6 +279,7 @@ class DocumentRepository:
         *,
         needs_review: bool | None = None,
         split: str | None = None,
+        source: str | None = None,
         seller_name: str | None = None,
         anomaly_flag: str | None = None,
         currency: str | None = None,
@@ -300,8 +301,14 @@ class DocumentRepository:
             )
             if needs_review is not None:
                 stmt = stmt.where(Document.needs_review.is_(needs_review))
-            if split:
-                stmt = stmt.where(Document.split == split.strip())
+            if source and source.strip():
+                stmt = stmt.where(Document.source == source.strip().lower())
+            if split and split.strip():
+                clean_split = split.strip()
+                if clean_split.lower() == "upload":
+                    stmt = stmt.where(Document.source == "upload")
+                else:
+                    stmt = stmt.where(Document.split == clean_split)
             if seller_name:
                 stmt = stmt.where(Invoice.seller_name.ilike(f"%{seller_name.strip()}%"))
             if currency:

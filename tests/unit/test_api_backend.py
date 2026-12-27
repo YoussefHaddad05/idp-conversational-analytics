@@ -638,3 +638,42 @@ def test_merge_same_line_prod_items_guardrails() -> None:
         ],
     )
     assert too_many_o == ["B-PROD_ITEM", "O", "O", "O", "B-PROD_ITEM"]
+
+
+@pytest.mark.unit
+def test_documents_upload_split_and_source_filtering(tmp_path: Path) -> None:
+    client, container, _ = _build_test_app(tmp_path)
+    try:
+        r_pdf = client.post(
+            "/api/documents/upload",
+            files={"file": ("u1.pdf", _make_pdf_bytes(digital=True), "application/pdf")},
+            data={"model_name": "bilstm_crf"},
+        )
+        assert r_pdf.status_code == 201
+        r_img = client.post(
+            "/api/documents/upload",
+            files={"file": ("u2.png", _make_png_bytes(), "image/png")},
+            data={"model_name": "bilstm_crf"},
+        )
+        assert r_img.status_code == 201
+
+        assert client.get("/api/documents").json()["total"] == 4
+
+        up_split = client.get("/api/documents", params={"split": "upload", "limit": 1, "offset": 0})
+        assert up_split.status_code == 200
+        assert up_split.json()["total"] == 2
+        assert len(up_split.json()["items"]) == 1
+        assert up_split.json()["items"][0]["source"] == "upload"
+
+        up_page2 = client.get("/api/documents", params={"split": "upload", "limit": 1, "offset": 1})
+        assert up_page2.status_code == 200
+        assert up_page2.json()["total"] == 2
+        assert len(up_page2.json()["items"]) == 1
+
+        up_src = client.get("/api/documents", params={"source": "upload"})
+        assert up_src.status_code == 200
+        assert up_src.json()["total"] == 2
+        assert all(it["source"] == "upload" for it in up_src.json()["items"])
+    finally:
+        client.close()
+        container.close()

@@ -59,6 +59,7 @@ export default function DocumentReviewPage() {
   const [currency, setCurrency] = useState("");
   const [subtotal, setSubtotal] = useState("");
   const [taxAmount, setTaxAmount] = useState("");
+  const [tipAmount, setTipAmount] = useState("");
   const [totalAmount, setTotalAmount] = useState("");
   const [verificationStatus, setVerificationStatus] =
     useState<VerificationStatus>("VERIFIED");
@@ -73,6 +74,7 @@ export default function DocumentReviewPage() {
     setCurrency(d.currency ?? "");
     setSubtotal(d.subtotal !== null ? String(d.subtotal) : "");
     setTaxAmount(d.tax_amount !== null ? String(d.tax_amount) : "");
+    setTipAmount(d.tip_amount !== null ? String(d.tip_amount) : "");
     setTotalAmount(d.total_amount !== null ? String(d.total_amount) : "");
     setVerificationStatus(
       d.verification_status === "VERIFIED" ? "VERIFIED" : "UNVERIFIED",
@@ -114,10 +116,11 @@ export default function DocumentReviewPage() {
 
   const subVal = toNumOrNull(subtotal);
   const taxVal = toNumOrNull(taxAmount) ?? 0;
+  const tipVal = toNumOrNull(tipAmount) ?? 0;
   const totVal = toNumOrNull(totalAmount);
   const previewDiff =
     subVal !== null && totVal !== null
-      ? Number((totVal - subVal - taxVal).toFixed(2))
+      ? Number((totVal - subVal - taxVal - tipVal).toFixed(2))
       : null;
 
   const handleSave = async (e: React.FormEvent) => {
@@ -133,6 +136,7 @@ export default function DocumentReviewPage() {
         currency: currency.trim() ? currency.trim().toUpperCase() : null,
         subtotal: subtotal.trim() || null,
         tax_amount: taxAmount.trim() || null,
+        tip_amount: tipAmount.trim() || null,
         total_amount: totalAmount.trim() || null,
         verification_status: verificationStatus,
         needs_review: needsReview,
@@ -393,6 +397,15 @@ export default function DocumentReviewPage() {
               />
             </div>
             <div>
+              <label className="block text-xs font-semibold text-slate-600">Tip Amount</label>
+              <input
+                type="text"
+                value={tipAmount}
+                onChange={(e) => setTipAmount(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
               <label className="block text-xs font-semibold text-slate-600">Total Amount</label>
               <input
                 type="text"
@@ -408,8 +421,8 @@ export default function DocumentReviewPage() {
             {previewDiff === null
               ? "Enter Subtotal & Total to preview arithmetic diff."
               : Math.abs(previewDiff) <= 0.01
-                ? "Balanced (total - subtotal - tax = 0.00)"
-                : `Difference = ${formatNumericValue(previewDiff)} (total - subtotal - tax)`}
+                ? "Balanced (total - subtotal - tax - tip = 0.00)"
+                : `Difference = ${formatNumericValue(previewDiff)} (total - subtotal - tax - tip)`}
           </div>
 
           <div>

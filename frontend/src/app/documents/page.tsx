@@ -28,6 +28,18 @@ function DocumentsExplorerInner() {
   const [split, setSplit] = useState(() => searchParams.get("split") ?? "");
   const [offset, setOffset] = useState(0);
 
+  const searchParamStr = searchParams.toString();
+  useEffect(() => {
+    const params = new URLSearchParams(searchParamStr);
+    setSearch(params.get("search") ?? "");
+    const nr = params.get("needs_review");
+    setNeedsReview(nr === "true" ? "true" : nr === "false" ? "false" : "all");
+    setAnomalyFlag(params.get("anomaly_flag") ?? "");
+    setCurrency(params.get("currency") ?? "");
+    setSplit(params.get("split") ?? "");
+    setOffset(0);
+  }, [searchParamStr]);
+
   const [knownFlags, setKnownFlags] = useState<string[]>([
     "INCOMPLETE_LINE_ITEMS",
     "UNPAIRED_LINE_FIELD",
@@ -87,7 +99,7 @@ function DocumentsExplorerInner() {
           needsReview === "true" ? true : needsReview === "false" ? false : undefined,
         anomaly_flag: anomalyFlag || undefined,
         currency: currency || undefined,
-        split: split === "upload" ? undefined : split || undefined,
+        split: split || undefined,
         limit: PAGE_SIZE,
         offset,
       });
@@ -114,10 +126,7 @@ function DocumentsExplorerInner() {
   };
 
   const total = data?.total ?? 0;
-  const items =
-    split === "upload"
-      ? (data?.items ?? []).filter((item) => item.source === "upload")
-      : (data?.items ?? []);
+  const items = data?.items ?? [];
   const startRow = total === 0 ? 0 : offset + 1;
   const endRow = Math.min(offset + PAGE_SIZE, total);
 

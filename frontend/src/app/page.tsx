@@ -218,6 +218,7 @@ export default function OverviewPage() {
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                 <XAxis
                   dataKey="seller_name"
+                  height={56}
                   tick={{ fontSize: 11 }}
                   interval={0}
                   angle={-15}

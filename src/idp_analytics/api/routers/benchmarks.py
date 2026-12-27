@@ -1,4 +1,4 @@
-"""6-model NLP benchmark report endpoint reading tracked JSON/CSV metrics reports."""
+"""5-model NLP benchmark report endpoint reading tracked JSON/CSV metrics reports."""
 
 from __future__ import annotations
 

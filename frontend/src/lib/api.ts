@@ -96,6 +96,7 @@ export function listDocuments(params: DocumentFilterParams = {}): Promise<Docume
     query.set("needs_review", String(params.needs_review));
   }
   if (params.split) query.set("split", params.split);
+  if (params.source) query.set("source", params.source);
   if (params.seller_name) query.set("seller_name", params.seller_name);
   if (params.anomaly_flag) query.set("anomaly_flag", params.anomaly_flag);
   if (params.currency) query.set("currency", params.currency);

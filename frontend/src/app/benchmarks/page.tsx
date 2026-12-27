@@ -88,6 +88,7 @@ export default function BenchmarksPage() {
     micro_f1: Number((m.micro_f1 * 100).toFixed(2)),
     macro_f1: Number((m.support_filtered_macro_f1 * 100).toFixed(2)),
     latency_ms: Number((m.avg_latency_ms ?? 0).toFixed(2)),
+    size_mb: Number((m.checkpoint_size_mb ?? 0).toFixed(2)),
   }));
 
   const toggleSort = (field: SortField) => {
@@ -151,10 +152,16 @@ export default function BenchmarksPage() {
             <ResponsiveContainer width="100%" height="100%">
               <ScatterChart margin={{ top: 12, right: 20, left: 4, bottom: 16 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis type="number" dataKey="latency_ms" name="Latency (ms/doc)" tick={{ fontSize: 11 }} />
+                <XAxis
+                  type="number"
+                  dataKey="latency_ms"
+                  name="Latency (ms/doc)"
+                  padding={{ left: 14, right: 14 }}
+                  tick={{ fontSize: 11 }}
+                />
                 <YAxis type="number" dataKey="micro_f1" name="Micro-F1 (%)" domain={[78, 98]} tick={{ fontSize: 11 }} />
-                <ZAxis dataKey="model_name" name="Model" />
-                <Tooltip cursor={{ strokeDasharray: "3 3" }} />
+                <ZAxis dataKey="size_mb" range={[70, 260]} name="Size (MB)" />
+                <Tooltip content={<LatencyScatterTooltip />} cursor={{ strokeDasharray: "3 3" }} />
                 <Scatter name="Models" data={chartData} fill="#d97706" />
               </ScatterChart>
             </ResponsiveContainer>
@@ -248,6 +255,34 @@ export default function BenchmarksPage() {
           </div>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+function LatencyScatterTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{
+    payload?: {
+      model_name: string;
+      micro_f1: number;
+      latency_ms: number;
+      size_mb: number;
+    };
+  }>;
+}) {
+  if (!active || !payload?.length || !payload[0]?.payload) return null;
+  const point = payload[0].payload;
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs shadow-md">
+      <div className="font-bold text-slate-900">{point.model_name}</div>
+      <div className="mt-1 space-y-0.5 text-slate-600">
+        <div>Micro-F1: {point.micro_f1.toFixed(2)}%</div>
+        <div>Avg Latency: {point.latency_ms.toFixed(2)} ms/doc</div>
+        <div>Model Size: {point.size_mb.toFixed(2)} MB</div>
+      </div>
     </div>
   );
 }

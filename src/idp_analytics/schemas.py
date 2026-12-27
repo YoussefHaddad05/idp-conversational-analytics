@@ -477,7 +477,7 @@ class BenchmarkModelOut(BaseModel):
 
 
 class BenchmarksResponse(BaseModel):
-    """6-model NLP benchmark summary loaded from `reports/benchmark_summary.*` and metrics JSONs."""
+    """5-model NLP benchmark summary loaded from `reports/benchmark_summary.*` and metrics JSONs."""
 
     model_config = ConfigDict(extra="forbid")
 
