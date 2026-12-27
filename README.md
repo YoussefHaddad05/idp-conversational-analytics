@@ -66,6 +66,13 @@ An end-to-end **Intelligent Document Processing (IDP)** and **Conversational Ana
 ![NLP Model Benchmark Lab](docs/screenshots/05-benchmark-lab.jpeg)
 *Interactive Micro-F1 vs. SF-Macro-F1 comparison, CPU latency vs. accuracy scatter plot, and sortable leaderboard.*
 
+### Infrastructure & Database
+![Docker PostgreSQL Container Image](docs/screenshots/06-docker-postgres.png)
+*Docker Desktop running the local `postgres:16-alpine` (`PG_VERSION=16.16`) database image (`IN USE`).*
+
+![DBeaver PostgreSQL Tables & Query](docs/screenshots/07-dbeaver-database.png)
+*DBeaver connected to local PostgreSQL (`localhost:5432`) inspecting `documents`, `line_items`, `chat_messages`, and a joined SQL query for `train_1131`.*
+
 ---
 
 ## Official 5-Model WildReceipt Benchmark
