@@ -15,8 +15,8 @@ import type {
   TokenIngestRequest,
 } from "./types";
 
-export const API_BASE_URL =
-  (process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
+const envApiUrl = (process.env.NEXT_PUBLIC_API_URL ?? "").trim().replace(/\/+$/, "");
+export const API_BASE_URL = envApiUrl || "/backend";
 
 export class APIError extends Error {
   status: number;
@@ -46,7 +46,11 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Network connection failed";
-    throw new APIError(0, `Unable to reach backend at ${API_BASE_URL}: ${msg}`);
+    const hint =
+      API_BASE_URL === "/backend"
+        ? "the Next.js /backend proxy or FastAPI server on port 8000"
+        : `backend at ${API_BASE_URL}`;
+    throw new APIError(0, `Unable to reach ${hint}: ${msg}`);
   }
 
   if (!resp.ok) {
