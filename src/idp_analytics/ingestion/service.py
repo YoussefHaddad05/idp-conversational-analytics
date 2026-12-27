@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -21,6 +22,7 @@ from idp_analytics.storage.postgres.database import get_session
 from idp_analytics.storage.postgres.document_repository import DocumentRepository
 from idp_analytics.storage.postgres.ingestion_log import token_digest
 from idp_analytics.storage.postgres.repository import log_ingestion_event, upsert_receipt
+from idp_analytics.storage.receipt_spans import CURRENCY_RE, parse_amount, same_row
 
 SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 SUPPORTED_UPLOAD_EXTENSIONS = SUPPORTED_IMAGE_EXTENSIONS | {".pdf"}
@@ -39,6 +41,77 @@ def _sanitize_upload_filename(filename: str) -> tuple[str, str]:
             f"Unsupported file extension '{ext or '<none>'}'. Supported: {supported}."
         )
     return clean_name, ext
+
+
+_NUMERIC_BRIDGE_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)*%?$")
+_SUMMARY_BRIDGE_WORDS = frozenset(
+    {"subtotal", "total", "tax", "cash", "change", "due", "balance"}
+)
+_MAX_PROD_BRIDGE_O_TOKENS = 2
+
+
+def _is_non_item_bridge_token(token: str) -> bool:
+    cleaned = token.strip()
+    if not cleaned:
+        return True
+    if cleaned.lower().strip(":.,") in _SUMMARY_BRIDGE_WORDS:
+        return True
+    if parse_amount(cleaned) is not None or CURRENCY_RE.search(cleaned):
+        return True
+    return bool(_NUMERIC_BRIDGE_RE.fullmatch(cleaned))
+
+
+def _merge_same_line_prod_items(
+    tokens: Sequence[str],
+    bio_tags: Sequence[str],
+    bboxes: Sequence[Sequence[int]] | None,
+) -> list[str]:
+    """Merge fragmented same-row PROD_ITEM tags on live uploads without altering WildReceipt eval."""
+    merged = list(bio_tags)
+    if (
+        bboxes is None
+        or not tokens
+        or len(tokens) != len(merged)
+        or len(bboxes) != len(tokens)
+    ):
+        return merged
+
+    prev_prod: int | None = None
+    for i, tag in enumerate(merged):
+        if tag == "I-PROD_ITEM":
+            if prev_prod is not None:
+                prev_prod = i
+            continue
+        if tag != "B-PROD_ITEM":
+            continue
+
+        if prev_prod is not None and i - prev_prod - 1 <= _MAX_PROD_BRIDGE_O_TOKENS:
+            can_merge = same_row(bboxes[prev_prod], bboxes[i])
+            if can_merge:
+                for j in range(prev_prod + 1, i):
+                    if (
+                        merged[j] != "O"
+                        or not same_row(bboxes[prev_prod], bboxes[j])
+                        or _is_non_item_bridge_token(tokens[j])
+                    ):
+                        can_merge = False
+                        break
+            if can_merge:
+                for k in range(prev_prod, i):
+                    left_box, right_box = bboxes[k], bboxes[k + 1]
+                    avg_height = 0.5 * (
+                        (left_box[3] - left_box[1]) + (right_box[3] - right_box[1])
+                    )
+                    x_gap = right_box[0] - left_box[2]
+                    if x_gap > max(3.0 * avg_height, 80.0) or x_gap < -max(0.5 * avg_height, 10.0):
+                        can_merge = False
+                        break
+            if can_merge:
+                for j in range(prev_prod + 1, i + 1):
+                    merged[j] = "I-PROD_ITEM"
+        prev_prod = i
+
+    return merged
 
 
 def _to_stored_filename(path: Path) -> str:
@@ -118,6 +191,8 @@ class DocumentIngestionService:
             image_path=image_path,
             image=image,
         )
+        if source_type == "upload" and eff_boxes:
+            bio_tags = _merge_same_line_prod_items(clean_tokens, bio_tags, eff_boxes)
 
         resolved_image_path = Path(image_path) if image_path is not None else None
         receipt = normalize_receipt(

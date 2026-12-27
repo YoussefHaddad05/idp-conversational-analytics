@@ -513,3 +513,128 @@ def test_local_bilstm_crf_checkpoint_cpu_smoke() -> None:
     assert all(tag == "O" or tag.startswith(("B-", "I-")) for tag in tags)
     assert any(tag.endswith("TOTAL") for tag in tags)
     assert datetime.now(UTC) is not None
+
+
+class _StaticTagNERRunner:
+    def __init__(self, tags: list[str]) -> None:
+        self._tags = list(tags)
+
+    def predict_tags(self, model_name: str | None, tokens: list[str], *_: Any, **__: Any) -> list[str]:  # noqa: ARG002
+        assert len(tokens) == len(self._tags)
+        return list(self._tags)
+
+
+@pytest.mark.unit
+def test_upload_merges_same_line_prod_items_and_bridges_short_o(tmp_path: Path) -> None:
+    tokens = ["LEFFE", "BEER", "12.99", "KELLOGGS", "SPECILA", "K", "CHO", "2.99", "TOTAL", "15.98"]
+    bboxes = [
+        [100, 100, 200, 140],
+        [220, 100, 310, 140],
+        [700, 100, 820, 140],
+        [100, 160, 240, 200],
+        [260, 160, 390, 200],
+        [410, 160, 440, 200],
+        [460, 160, 530, 200],
+        [700, 160, 820, 200],
+        [100, 240, 220, 280],
+        [700, 240, 820, 280],
+    ]
+    raw_tags = [
+        "B-PROD_ITEM",
+        "B-PROD_ITEM",
+        "B-PROD_PRICE",
+        "B-PROD_ITEM",
+        "B-PROD_ITEM",
+        "O",
+        "B-PROD_ITEM",
+        "B-PROD_PRICE",
+        "O",
+        "B-TOTAL",
+    ]
+    client, container, _ = _build_test_app(tmp_path, ner_runner=_StaticTagNERRunner(raw_tags))
+    try:
+        detail = container.ingestion_service.ingest_tokens(
+            tokens,
+            bboxes,
+            filename="pionner.jpeg",
+            model_name="layoutlmv3",
+            source_type="upload",
+        )
+        assert len(detail.line_items) == 2
+        assert detail.line_items[0].description == "LEFFE BEER"
+        assert detail.line_items[0].line_total == pytest.approx(12.99)
+        assert detail.line_items[1].description == "KELLOGGS SPECILA K CHO"
+        assert detail.line_items[1].line_total == pytest.approx(2.99)
+        assert "INCOMPLETE_LINE_ITEMS" not in detail.anomaly_flags
+        assert detail.math_reconciled is True
+
+        # Non-upload source_type must NOT alter raw BIO tags
+        wild_detail = container.ingestion_service.ingest_tokens(
+            tokens,
+            bboxes,
+            filename="wild.jpeg",
+            model_name="layoutlmv3",
+            source_type="wildreceipt",
+        )
+        assert len(wild_detail.line_items) == 5
+        assert "INCOMPLETE_LINE_ITEMS" in wild_detail.anomaly_flags
+    finally:
+        client.close()
+        container.close()
+
+
+@pytest.mark.unit
+def test_merge_same_line_prod_items_guardrails() -> None:
+    from idp_analytics.ingestion.service import _merge_same_line_prod_items
+
+    # 1. Different Y-rows must stay separate
+    diff_row = _merge_same_line_prod_items(
+        ["MILK", "BREAD"],
+        ["B-PROD_ITEM", "B-PROD_ITEM"],
+        [[100, 100, 200, 130], [100, 200, 220, 230]],
+    )
+    assert diff_row == ["B-PROD_ITEM", "B-PROD_ITEM"]
+
+    # 2. Separated by B-PROD_PRICE on the same row must stay separate
+    price_sep = _merge_same_line_prod_items(
+        ["MILK", "3.50", "BREAD"],
+        ["B-PROD_ITEM", "B-PROD_PRICE", "B-PROD_ITEM"],
+        [[100, 100, 180, 130], [200, 100, 260, 130], [280, 100, 360, 130]],
+    )
+    assert price_sep == ["B-PROD_ITEM", "B-PROD_PRICE", "B-PROD_ITEM"]
+
+    # 3. Large horizontal gap (two-column layout) must stay separate
+    wide_gap = _merge_same_line_prod_items(
+        ["MILK", "BREAD"],
+        ["B-PROD_ITEM", "B-PROD_ITEM"],
+        [[100, 100, 180, 130], [500, 100, 580, 130]],
+    )
+    assert wide_gap == ["B-PROD_ITEM", "B-PROD_ITEM"]
+
+    # 4. Intervening numeric/price O token or >2 O tokens must NOT bridge
+    numeric_o = _merge_same_line_prod_items(
+        ["MILK", "12.99", "BREAD"],
+        ["B-PROD_ITEM", "O", "B-PROD_ITEM"],
+        [[100, 100, 180, 130], [195, 100, 255, 130], [270, 100, 350, 130]],
+    )
+    assert numeric_o == ["B-PROD_ITEM", "O", "B-PROD_ITEM"]
+
+    summary_o = _merge_same_line_prod_items(
+        ["MILK", "TOTAL", "BREAD"],
+        ["B-PROD_ITEM", "O", "B-PROD_ITEM"],
+        [[100, 100, 180, 130], [195, 100, 255, 130], [270, 100, 350, 130]],
+    )
+    assert summary_o == ["B-PROD_ITEM", "O", "B-PROD_ITEM"]
+
+    too_many_o = _merge_same_line_prod_items(
+        ["A", "B", "C", "D", "E"],
+        ["B-PROD_ITEM", "O", "O", "O", "B-PROD_ITEM"],
+        [
+            [100, 100, 120, 130],
+            [130, 100, 150, 130],
+            [160, 100, 180, 130],
+            [190, 100, 210, 130],
+            [220, 100, 240, 130],
+        ],
+    )
+    assert too_many_o == ["B-PROD_ITEM", "O", "O", "O", "B-PROD_ITEM"]
