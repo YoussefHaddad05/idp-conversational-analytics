@@ -113,7 +113,7 @@ export default function BenchmarksPage() {
           </p>
         </div>
         <div className="rounded-lg border border-teal-200 bg-teal-50 px-3.5 py-2 text-xs font-semibold text-teal-800">
-          {models.length} / 6 models locked (BERT slot ready for automatic inclusion)
+          {models.length} evaluated models locked (WildReceipt official split)
         </div>
       </div>
 
