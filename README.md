@@ -44,6 +44,30 @@ An end-to-end **Intelligent Document Processing (IDP)** and **Conversational Ana
 
 ---
 
+## Platform Screenshots
+
+### Overview Dashboard (`/`)
+![Overview Dashboard](docs/screenshots/01-overview-dashboard.jpeg)
+*Live KPI summary (`1,739` receipts, `8,512` line items), PostgreSQL/ChromaDB/PaddleOCR/NER health panel, and store & currency charts.*
+
+### Live Upload & Extraction (`/upload`)
+![Live Upload & Extraction](docs/screenshots/02-upload-extraction.jpeg)
+*Receipt upload processed with `layoutlmv3` (`Subtotal 15.98`, `Tax 1.15`, `Total 17.13`, `Reconciled`) showing merged multi-word line items (`LEFFE BEER`, `KELLOGGS SPECILA K CHO`).*
+
+### Receipts Explorer & Review Queue (`/documents`)
+![Receipts Explorer & Review Queue](docs/screenshots/03-documents-queue.jpeg)
+*Searchable and filterable review queue displaying reconciliation badges, anomaly flags (`INCOMPLETE_LINE_ITEMS`, `MATH_MISMATCH`, `DUPLICATE_TOTAL_SPAN`), and HITL review triggers.*
+
+### Conversational Analytics (`/chat`)
+![Conversational Analytics](docs/screenshots/04-conversational-analytics.jpeg)
+*Persistent chat sessions alongside an `ANALYTICAL` Text-to-SQL response (`What are the top 5 stores by total spend?`) and Recharts bar visualization.*
+
+### NLP Model Benchmark Lab (`/benchmarks`)
+![NLP Model Benchmark Lab](docs/screenshots/05-benchmark-lab.jpeg)
+*Interactive Micro-F1 vs. SF-Macro-F1 comparison, CPU latency vs. accuracy scatter plot, and sortable leaderboard.*
+
+---
+
 ## Official 5-Model WildReceipt Benchmark
 
 All models are evaluated under identical conditions on the official OpenMMLab **WildReceipt** `test` split (`472` receipts, `split_mode="official"`, strict `seqeval` IOB2 entity matching across all `12` active value entities; `0` zero-support entities so `macro_f1 == support_filtered_macro_f1`). Metrics are sourced directly from [`reports/benchmark_summary.csv`](reports/benchmark_summary.csv) and `reports/metrics/*_official.json`.
