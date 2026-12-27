@@ -82,6 +82,8 @@ frontend/.next/
 frontend/out/
 frontend/dist/
 frontend/.env.local
+frontend/.env*.local
+frontend/tsconfig.tsbuildinfo
 npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
