@@ -8,6 +8,8 @@ const nextConfig: NextConfig = {
   },
   experimental: {
     proxyTimeout: 120_000,
+    // Keep proxy body buffer above FastAPI's 10 MB cap so oversized uploads aren't truncated mid-stream and reach FastAPI for a 413 response.
+    middlewareClientMaxBodySize: "25mb",
   },
   async rewrites() {
     return [
